@@ -31,9 +31,11 @@ async def lifespan(app: FastAPI):
             limiter.tokens_used[r["team_id"]] = int(r["t"] or 0)
     from . import seed
     seed.ensure_demo()
-    from .router import probe_providers
+    from .router import probe_providers, reprobe_loop
     await probe_providers()
+    reprobe = asyncio.create_task(reprobe_loop())
     yield
+    reprobe.cancel()
     await traces.drain()
     from .router import spend_cap
     spend_cap.flush()

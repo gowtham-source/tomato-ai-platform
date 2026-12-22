@@ -106,7 +106,7 @@ class Breaker:
         now = time.monotonic()
         self.last_failure = now
         if hard:
-            self.hard_disabled_until = now + 600
+            self.hard_disabled_until = now + 900  # renewed by the periodic re-probe
         self.window.append((now, False))
         self._trim(now)
         self.consecutive += 1
@@ -336,6 +336,7 @@ async def probe_providers():
     async def one(p, d):
         try:
             await complete(p, d.upstream_model, body, set())
+            breakers[p].hard_disabled_until = 0.0  # billing/creds fixed: re-admit
             return p, "ok"
         except UpstreamError as e:
             if e.kind == "provider_fatal":
@@ -347,6 +348,17 @@ async def probe_providers():
     res = await asyncio.gather(*(one(p, d) for p, d in probes.items()))
     for p, r in res:
         print(f"provider probe {p}: {r}")
+
+
+async def reprobe_loop(interval_s: float = 300.0):
+    """Re-probe every few minutes so a hard-disabled provider stays out until it truly
+    recovers (no flapping back into /api/eval/providers when a fixed timer expires)."""
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            await probe_providers()
+        except Exception as e:  # never let the loop die
+            print(f"reprobe error: {e}")
 
 
 async def sleep_backoff(attempt: int, retry_after: float | None):
