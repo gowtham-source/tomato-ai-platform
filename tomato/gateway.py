@@ -240,7 +240,8 @@ async def chat_completions(request: Request):
                    headers={"X-Tomato-Budget-Remaining-INR": f"{adm.remaining_micro_inr / 1e6:.6f}"})
 
     # ------------------------------------------------------------------ semantic cache
-    no_cache = "no-cache" in hdr.get("cache-control", "").lower() or not team.cache_enabled
+    # chaos requests exist to exercise failover: never short-circuit them with a cache hit
+    no_cache = "no-cache" in hdr.get("cache-control", "").lower() or not team.cache_enabled or bool(chaos)
     eligible, why = cache.eligible(body, red.found, no_cache)
     ns_key, last_user = None, ""
     if eligible:
