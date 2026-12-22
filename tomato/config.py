@@ -50,6 +50,11 @@ class Settings:
     limiter_backend = os.getenv("LIMITER_BACKEND", "memory")  # memory | redis
     trace_queue = os.getenv("TRACE_QUEUE", "memory")  # memory | redis (needs `python -m tomato.trace_worker`)
     gemini_api_key = os.getenv("GEMINI_API_KEY", "")
+    xai_api_key = os.getenv("XAI_API_KEY", "")
+    # thinking models default to this effort unless the caller sets reasoning_effort ("" = provider default)
+    default_reasoning_effort = os.getenv("DEFAULT_REASONING_EFFORT", "low")
+    # inject the admin token into /admin so the console opens pre-authenticated (demo convenience)
+    admin_ui_preload_token = os.getenv("ADMIN_UI_PRELOAD_TOKEN", "true").lower() in ("1", "true", "yes")
     google_credentials = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "")
     vertex_spend_cap_usd = float(os.getenv("VERTEX_SPEND_CAP_USD", "20"))
     usd_inr = float(os.getenv("USD_INR", "92.35"))

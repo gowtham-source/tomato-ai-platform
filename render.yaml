@@ -12,6 +12,8 @@ services:
         sync: false
       - key: GEMINI_API_KEY          # optional (AI Studio); auto-disabled if billing fails
         sync: false
+      - key: XAI_API_KEY             # optional (xAI Grok); auto-disabled until credits are available
+        sync: false
       - key: ADMIN_TOKEN
         generateValue: true
       - key: VERTEX_SPEND_CAP_USD

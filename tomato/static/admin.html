@@ -105,7 +105,7 @@
 <script>
 const TABS = ["dashboard","teams","prompts","evals","traces","agent","shadow"];
 const $ = id => document.getElementById(id);
-$("tok").value = localStorage.getItem("tok") || "tomato-admin";
+$("tok").value = window.TOMATO_ADMIN_TOKEN || localStorage.getItem("tok") || "tomato-admin";
 $("tok").onchange = () => localStorage.setItem("tok", $("tok").value);
 $("nav").innerHTML = TABS.map(t => `<button data-t="${t}">${t[0].toUpperCase()+t.slice(1)}</button>`).join("");
 document.querySelectorAll("#nav button").forEach(b => b.onclick = () => show(b.dataset.t));

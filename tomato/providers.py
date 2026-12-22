@@ -19,6 +19,8 @@ RETRYABLE = {408, 429, 500, 502, 503, 504, 529}
 PROVIDER_FATAL = {401, 402, 403}  # credentials or billing: fail over, open breaker hard
 DEPLOYMENT_MISSING = {404}  # model not on this provider: fail over, no breaker penalty
 
+THINKING_UPSTREAMS = ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.1-pro", "gemini-2.5-flash", "gpt-oss")
+
 ALLOWED_FIELDS = {
     "messages", "model", "temperature", "top_p", "max_tokens", "max_completion_tokens", "stream",
     "stream_options", "tools", "tool_choice", "response_format", "stop", "n", "seed",
@@ -106,6 +108,8 @@ async def _endpoint(provider: str) -> tuple[str, dict]:
     if provider == "gemini":
         return ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
                 {"Authorization": f"Bearer {settings.gemini_api_key}"})
+    if provider == "xai":
+        return "https://api.x.ai/v1/chat/completions", {"Authorization": f"Bearer {settings.xai_api_key}"}
     if provider == "mock":
         base = settings.mock_upstream_url or "http://127.0.0.1:9900"
         return f"{base.rstrip('/')}/v1/chat/completions", {}
@@ -162,6 +166,10 @@ def _fix_tool_history(messages: list, google_gemini: bool) -> list:
 
 def build_body(body: dict, upstream_model: str, stream: bool) -> dict:
     out = {k: v for k, v in body.items() if k in ALLOWED_FIELDS}
+    if "reasoning_effort" not in out and settings.default_reasoning_effort and \
+            any(t in upstream_model for t in THINKING_UPSTREAMS):
+        # thinking models otherwise spend 2-7 s reasoning before the first token (measured)
+        out["reasoning_effort"] = settings.default_reasoning_effort
     if out.get("messages"):
         gg = "gemini" in upstream_model and "gemma" not in upstream_model
         out["messages"] = _fix_tool_history(out["messages"], gg)

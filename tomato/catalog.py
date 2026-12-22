@@ -48,14 +48,17 @@ _m("gemini-3.1-pro-preview", "google", 2.00, 12.00, 95, [("vertex", "google/gemi
 # Open-weight models from other vendors, served through Vertex Model-as-a-Service (separate endpoint pool)
 _m("gpt-oss-120b", "openai", 0.15, 0.60, 78, [("vertex-maas", "openai/gpt-oss-120b-maas")], 500)
 _m("gemma-4-26b", "google-open", 0.10, 0.40, 65, [("vertex-maas", "google/gemma-4-26b-a4b-it-maas"), ("gemini", "gemma-4-26b-a4b-it")], 500)
+# xAI Grok: native xAI API, with Vertex partner-model MaaS as a second failure domain for grok-4.20
+_m("grok-4.20", "xai", 2.00, 6.00, 88, [("xai", "grok-4.20-non-reasoning"), ("vertex-maas", "xai/grok-4.20-non-reasoning")], 1000)
+_m("grok-4.1-fast", "xai", 0.20, 0.50, 80, [("xai", "grok-4.1-fast-non-reasoning")], 500)
 # deterministic local upstream for load tests (zero cost)
 _m("mock-fast", "mock", 0.0, 0.0, 10, [("mock", "mock-fast")], 50)
 
 # Route-policy candidate pools (ordered tie-breaks; the router re-ranks them per request)
 POLICY_POOLS = {
     "cheapest": ["gemma-4-26b", "gpt-oss-120b", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash"],
-    "fastest": ["gpt-oss-120b", "gemini-3.1-flash-lite", "gemma-4-26b", "gemini-3.5-flash-lite", "gemini-2.5-flash"],
-    "best_quality": ["gemini-3.8-flash", "gemini-3.5-flash", "gpt-oss-120b", "gemini-2.5-flash", "gemini-3.1-flash-lite"],
+    "fastest": ["gpt-oss-120b", "grok-4.1-fast", "gemini-3.1-flash-lite", "gemma-4-26b", "gemini-3.5-flash-lite", "gemini-2.5-flash"],
+    "best_quality": ["gemini-3.8-flash", "gemini-3.5-flash", "grok-4.20", "gpt-oss-120b", "gemini-2.5-flash", "gemini-3.1-flash-lite"],
 }
 
 
@@ -64,12 +67,14 @@ def provider_configured(name: str) -> bool:
         return bool(settings.google_credentials)
     if name == "gemini":
         return bool(settings.gemini_api_key)
+    if name == "xai":
+        return bool(settings.xai_api_key)
     if name == "mock":
         return bool(settings.mock_upstream_url) or settings.enable_mock_provider
     return False
 
 
-ALL_PROVIDERS = ["vertex", "vertex-maas", "gemini", "mock"]
+ALL_PROVIDERS = ["vertex", "vertex-maas", "xai", "gemini", "mock"]
 
 
 def micro_inr(model: Model, tokens_in: int, tokens_out: int, cached_in: int = 0) -> int:

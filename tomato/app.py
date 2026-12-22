@@ -5,12 +5,13 @@ SERVICE_ROLE controls which planes this process serves:
 Run: uvicorn tomato.app:app --port 8080
 """
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
 from . import embed, gateway, traces
 from .config import settings
@@ -57,4 +58,8 @@ if ROLE in ("all", "control"):
 
     @app.get("/admin")
     async def admin_ui():
-        return FileResponse(STATIC / "admin.html")
+        if not settings.admin_ui_preload_token:
+            return FileResponse(STATIC / "admin.html")
+        html = (STATIC / "admin.html").read_text(encoding="utf-8")
+        inject = f"<script>window.TOMATO_ADMIN_TOKEN={json.dumps(settings.admin_token)};</script>"
+        return HTMLResponse(html.replace("<head>", "<head>" + inject, 1), headers={"Cache-Control": "no-store"})
