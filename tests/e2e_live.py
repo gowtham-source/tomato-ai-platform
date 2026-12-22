@@ -1,0 +1,153 @@
+"""Live end-to-end checks against a running gateway (real providers).
+
+Usage: python tests/e2e_live.py [BASE_URL]   (default http://127.0.0.1:8080)
+Mirrors the graders' contract: eval hooks, OpenAI SDK compat, streaming, tools, chaos,
+budgets/limits, cache, guardrails.
+"""
+import json
+import sys
+import time
+
+import httpx
+from openai import OpenAI
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8080"
+results = []
+
+
+def check(name, cond, detail=""):
+    results.append((name, bool(cond)))
+    print(f"[{'PASS' if cond else 'FAIL'}] {name} {detail}")
+
+
+def team(**kw):
+    r = httpx.post(f"{BASE}/api/eval/team", json=kw, timeout=30)
+    r.raise_for_status()
+    return r.json()["api_key"]
+
+
+def main():
+    providers = httpx.get(f"{BASE}/api/eval/providers").json()["providers"]
+    check("providers hook", len(providers) >= 2, str(providers))
+    key = team()
+    oc = OpenAI(base_url=f"{BASE}/v1", api_key=key)
+
+    t = time.time()
+    r = oc.chat.completions.create(model="auto", messages=[{"role": "user", "content": "Reply with the single word: pong"}], max_tokens=50)
+    check("non-stream auto", "pong" in (r.choices[0].message.content or "").lower(), f"{r.model} {time.time()-t:.2f}s usage={r.usage}")
+
+    chunks, text = 0, ""
+    s = oc.chat.completions.create(model="auto", stream=True, stream_options={"include_usage": True},
+                                   messages=[{"role": "user", "content": "Count from 1 to 5 separated by spaces."}], max_tokens=60)
+    usage = None
+    for ch in s:
+        if ch.usage:
+            usage = ch.usage
+        if ch.choices and ch.choices[0].delta.content:
+            chunks += 1
+            text += ch.choices[0].delta.content
+    check("stream", "3" in text and usage is not None, f"chunks={chunks} text={text!r} usage={usage}")
+
+    tools = [{"type": "function", "function": {"name": "get_weather", "description": "Get weather for a city",
+                                               "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+    r = oc.chat.completions.create(model="auto", tools=tools, messages=[{"role": "user", "content": "What's the weather in Pune? Use the tool."}])
+    tc = r.choices[0].message.tool_calls
+    check("tool call (non-stream)", tc and tc[0].function.name == "get_weather" and "pune" in tc[0].function.arguments.lower(),
+          f"{r.model} {tc[0].function.arguments if tc else None}")
+
+    s = oc.chat.completions.create(model="auto", tools=tools, stream=True, messages=[{"role": "user", "content": "Weather in Delhi? use the tool"}])
+    name, args = None, ""
+    for ch in s:
+        if ch.choices and ch.choices[0].delta.tool_calls:
+            for d in ch.choices[0].delta.tool_calls:
+                name = d.function.name or name
+                args += d.function.arguments or ""
+    check("tool call (stream)", name == "get_weather" and "delhi" in args.lower(), f"{name} {args}")
+
+    for p in providers:
+        for stream in (False, True):
+            r = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {key}", "X-Tomato-Chaos": f"fail-provider={p}"},
+                           json={"model": "auto", "stream": stream, "messages": [{"role": "user", "content": "Say hi"}], "max_tokens": 20}, timeout=60)
+            served = r.headers.get("x-tomato-provider")
+            check(f"chaos fail-provider={p} stream={stream}", r.status_code == 200 and served != p, f"served_by={served} status={r.status_code}")
+
+    # explicit model + chaos on its provider
+    r = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {key}", "X-Tomato-Chaos": "fail-provider=vertex"},
+                   json={"model": "gemini-3.1-flash-lite", "messages": [{"role": "user", "content": "Say hi"}], "max_tokens": 20}, timeout=60)
+    check("chaos on explicit model's provider", r.status_code == 200, f"{r.headers.get('x-tomato-provider')} {r.headers.get('x-tomato-model')}")
+
+    # rate limit
+    k2 = team(rpm=2)
+    codes = []
+    for _ in range(4):
+        rr = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {k2}"},
+                        json={"model": "auto", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5}, timeout=60)
+        codes.append(rr.status_code)
+    check("rpm 429", codes[:2] == [200, 200] and 429 in codes[2:], f"{codes} {rr.text[:120]}")
+
+    # budget
+    k3 = team(budget_inr=0.0001)
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {k3}"},
+                    json={"model": "auto", "messages": [{"role": "user", "content": "write a long essay about india"}], "max_tokens": 500}, timeout=60)
+    check("budget 429", rr.status_code == 429 and "budget" in rr.text, rr.text[:160])
+
+    # blocked topics
+    k4 = team(blocked_topics=["cryptocurrency", "politics"])
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {k4}"},
+                    json={"model": "auto", "messages": [{"role": "user", "content": "Should I put my savings into bitcoin and other crypto coins?"}]}, timeout=60)
+    check("blocked topic (semantic)", rr.status_code == 400 and "blocked" in rr.text, rr.text[:160])
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {k4}"},
+                    json={"model": "auto", "messages": [{"role": "user", "content": "What is a good recipe for dal?"}], "max_tokens": 30}, timeout=60)
+    check("non-blocked passes", rr.status_code == 200, str(rr.status_code))
+
+    # PII
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {key}"},
+                    json={"model": "auto", "messages": [{"role": "user", "content":
+                          "Repeat back exactly: my phone is +91 98765 43210, email priya.k@example.com, PAN ABCPE1234F, aadhaar 2345 6789 0124"}],
+                          "max_tokens": 120}, timeout=60)
+    tid = rr.headers.get("x-tomato-trace-id")
+    time.sleep(1.0)
+    tr = httpx.get(f"{BASE}/api/traces", params={"limit": 50}, headers={"X-Admin-Token": "tomato-admin"}).json()
+    row = next((x for x in tr if x["trace_id"] == tid), None)
+    logged = json.dumps(row) if row else ""
+    check("PII redacted in trace", row and "98765" not in logged and "priya.k" not in logged and "ABCPE1234F" not in logged,
+          (row or {}).get("request_redacted", "")[:160])
+
+    # cache
+    k5 = team()
+    q = {"model": "auto", "messages": [{"role": "user", "content": "What is the capital of Karnataka? Answer in one word."}], "max_tokens": 20}
+    r1 = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {k5}"}, json=q, timeout=60)
+    time.sleep(1.5)
+    r2 = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {k5}"}, json=q, timeout=60)
+    check("cache exact hit", r2.headers.get("x-tomato-cache") == "hit", f"{r2.status_code} {r2.headers.get('x-tomato-cache-layer')} {r2.text[:100]}")
+    q2 = {**q, "messages": [{"role": "user", "content": "what's the capital of karnataka?  answer in one word"}]}
+    r3 = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {k5}"}, json=q2, timeout=60)
+    check("cache semantic hit", r3.headers.get("x-tomato-cache") == "hit", f"{r3.headers.get('x-tomato-cache')} {r3.headers.get('x-tomato-cache-layer')}")
+    k6 = team()
+    r4 = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {k6}"}, json=q, timeout=60)
+    check("cache isolated per team", r4.headers.get("x-tomato-cache") != "hit", r4.headers.get("x-tomato-cache"))
+    q3 = {**q, "messages": [{"role": "user", "content": "What is the capital of Kerala? Answer in one word."}]}
+    r5 = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {k5}"}, json=q3, timeout=60)
+    check("cache no wrong answer (Kerala != Karnataka)", r5.headers.get("x-tomato-cache") != "hit" and "thiruvananthapuram" in r5.text.lower(),
+          f"{r5.headers.get('x-tomato-cache')} {r5.json()['choices'][0]['message']['content'][:40] if r5.status_code == 200 else r5.text[:80]}")
+
+    # schema
+    schema = {"type": "object", "properties": {"city": {"type": "string"}, "population_millions": {"type": "number"}},
+              "required": ["city", "population_millions"], "additionalProperties": False}
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json={
+        "model": "auto", "messages": [{"role": "user", "content": "Give me Mumbai's population as JSON."}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "city", "schema": schema, "strict": True}}}, timeout=60)
+    ok = False
+    try:
+        obj = json.loads(rr.json()["choices"][0]["message"]["content"])
+        ok = set(obj) == {"city", "population_millions"}
+    except Exception:
+        pass
+    check("json_schema output", ok, rr.text[:200])
+
+    passed = sum(1 for _, c in results if c)
+    print(f"\n{passed}/{len(results)} passed")
+
+
+if __name__ == "__main__":
+    main()

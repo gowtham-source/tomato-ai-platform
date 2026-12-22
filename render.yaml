@@ -1,0 +1,28 @@
+# Render Blueprint: New > Blueprint > pick this repo. Fill the secret env vars when prompted.
+services:
+  - type: web
+    name: tomato-ai-platform
+    runtime: docker
+    plan: free            # use "starter" to avoid cold starts during grading
+    healthCheckPath: /healthz
+    envVars:
+      - key: ENABLE_EVAL_HOOKS
+        value: "true"
+      - key: VERTEX_SA_JSON          # paste the full service-account JSON
+        sync: false
+      - key: GEMINI_API_KEY          # optional (AI Studio); auto-disabled if billing fails
+        sync: false
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: VERTEX_SPEND_CAP_USD
+        value: "20"
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-kv
+          property: connectionString
+  - type: keyvalue
+    name: tomato-kv
+    plan: free
+    ipAllowList: []
+    maxmemoryPolicy: noeviction

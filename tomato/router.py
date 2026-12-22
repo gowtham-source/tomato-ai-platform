@@ -1,0 +1,356 @@
+"""Routing, health tracking, circuit breakers, retries and failover.
+
+Health is tracked per *deployment* (provider, upstream_model):
+  - Peak-EWMA TTFT: a spike snaps the estimate up immediately, recovery decays with tau=10s.
+    Score = ewma_ttft * (inflight + 1)  -> used by the `fastest` policy.
+  - Circuit breaker per provider (CLOSED -> OPEN -> HALF_OPEN):
+      CLOSED: sliding 30s window; opens at >=50% failures with >=10 calls, or 5 consecutive failures.
+      OPEN: skipped by the router; cooldown 30s, doubling to 120s on repeated trips.
+      HALF_OPEN: at most 3 concurrent probe requests; 3 successes close it, 1 failure re-opens.
+    Chaos-injected failures never touch breaker state (per-request test hook only).
+  - Panic mode: if every candidate's breaker is open, try them anyway (least recently failed first)
+    rather than return a guaranteed 503.
+Retries: full-jitter backoff (base 100ms, cap 1.5s), at most 1 retry on the same deployment,
+then fail over; Retry-After > 2s skips straight to failover. A per-provider retry budget caps
+retries at 20% of recent traffic (min 10/s) so retries can't amplify an outage.
+"""
+import asyncio
+import math
+import random
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+from . import catalog
+from .catalog import MODELS, POLICY_POOLS, Deployment, Model
+from .config import settings
+from .db import db
+
+TAU = 10.0
+
+
+@dataclass
+class DeployHealth:
+    ewma_ttft: float
+    last: float = field(default_factory=time.monotonic)
+    inflight: int = 0
+
+    def observe(self, ttft_ms: float) -> None:
+        now = time.monotonic()
+        w = math.exp(-(now - self.last) / TAU)
+        self.last = now
+        if ttft_ms > self.ewma_ttft:
+            self.ewma_ttft = ttft_ms  # peak: snap up
+        else:
+            self.ewma_ttft = self.ewma_ttft * w + ttft_ms * (1 - w)
+
+    def score(self) -> float:
+        return self.ewma_ttft * (self.inflight + 1)
+
+
+class Breaker:
+    CLOSED, OPEN, HALF_OPEN = "closed", "open", "half_open"
+
+    def __init__(self, name: str):
+        self.name = name
+        self.state = self.CLOSED
+        self.window: deque = deque()  # (ts, ok)
+        self.consecutive = 0
+        self.opened_at = 0.0
+        self.cooldown = 30.0
+        self.trips = 0
+        self.probes_inflight = 0
+        self.probe_successes = 0
+        self.last_failure = 0.0
+        self.hard_disabled_until = 0.0  # credentials/billing failures
+
+    def _trim(self, now):
+        while self.window and now - self.window[0][0] > 30:
+            self.window.popleft()
+
+    def allow(self) -> bool:
+        now = time.monotonic()
+        if now < self.hard_disabled_until:
+            return False
+        if self.state == self.OPEN:
+            if now - self.opened_at >= self.cooldown:
+                self.state = self.HALF_OPEN
+                self.probes_inflight = 0
+                self.probe_successes = 0
+            else:
+                return False
+        if self.state == self.HALF_OPEN:
+            if self.probes_inflight >= 3:
+                return False
+            self.probes_inflight += 1
+        return True
+
+    def release_probe(self):
+        if self.state == self.HALF_OPEN and self.probes_inflight > 0:
+            self.probes_inflight -= 1
+
+    def success(self):
+        now = time.monotonic()
+        self.window.append((now, True))
+        self._trim(now)
+        self.consecutive = 0
+        if self.state == self.HALF_OPEN:
+            self.release_probe()
+            self.probe_successes += 1
+            if self.probe_successes >= 3:
+                self.state = self.CLOSED
+                self.cooldown = 30.0
+                self.window.clear()
+
+    def failure(self, hard: bool = False):
+        now = time.monotonic()
+        self.last_failure = now
+        if hard:
+            self.hard_disabled_until = now + 600
+        self.window.append((now, False))
+        self._trim(now)
+        self.consecutive += 1
+        if self.state == self.HALF_OPEN:
+            self._open(now, double=True)
+            return
+        fails = sum(1 for _, ok in self.window if not ok)
+        n = len(self.window)
+        if self.consecutive >= 5 or (n >= 10 and fails / n >= 0.5):
+            self._open(now)
+
+    def _open(self, now, double=False):
+        self.trips += 1
+        if double or self.state == self.OPEN:
+            self.cooldown = min(self.cooldown * 2, 120.0)
+        self.state = self.OPEN
+        self.opened_at = now
+
+    def snapshot(self) -> dict:
+        now = time.monotonic()
+        self._trim(now)
+        n = len(self.window)
+        return {
+            "state": "disabled" if now < self.hard_disabled_until else self.state,
+            "error_rate_30s": round(sum(1 for _, ok in self.window if not ok) / n, 3) if n else 0.0,
+            "calls_30s": n, "consecutive_failures": self.consecutive, "trips": self.trips,
+            "cooldown_s": self.cooldown,
+        }
+
+
+class RetryBudget:
+    def __init__(self):
+        self.reqs: deque = deque()
+        self.retries: deque = deque()
+
+    def _trim(self, dq, now):
+        while dq and now - dq[0] > 10:
+            dq.popleft()
+
+    def note_request(self):
+        self.reqs.append(time.monotonic())
+
+    def try_spend(self) -> bool:
+        now = time.monotonic()
+        self._trim(self.reqs, now)
+        self._trim(self.retries, now)
+        allowed = max(100, 0.2 * len(self.reqs))  # 10/s floor over a 10s window
+        if len(self.retries) < allowed:
+            self.retries.append(now)
+            return True
+        return False
+
+
+health: dict[Deployment, DeployHealth] = {}
+breakers: dict[str, Breaker] = {p: Breaker(p) for p in catalog.ALL_PROVIDERS}
+retry_budgets: dict[str, RetryBudget] = {p: RetryBudget() for p in catalog.ALL_PROVIDERS}
+
+
+def h(dep: Deployment, model: Model) -> DeployHealth:
+    x = health.get(dep)
+    if x is None:
+        x = health[dep] = DeployHealth(model.prior_ttft_ms)
+    return x
+
+
+# ---------------------------------------------------------------- Vertex spend cap
+class SpendCap:
+    """Hard USD cap on Google Cloud (Vertex) spend, persisted across restarts."""
+
+    REDIS_KEY = "tomato:spend:vertex_usd"
+
+    def __init__(self):
+        row = db.one("SELECT usd FROM provider_spend WHERE provider='vertex_total'")
+        self.usd = row["usd"] if row else 0.0
+        self._dirty = 0
+        self._r = None
+        if settings.redis_url:  # durable across restarts/redeploys (ephemeral disks on PaaS)
+            try:
+                import redis
+                self._r = redis.Redis.from_url(settings.redis_url, socket_timeout=2)
+                self.usd = max(self.usd, float(self._r.get(self.REDIS_KEY) or 0))
+            except Exception as e:
+                print("spend cap: redis unavailable, using local store:", e)
+                self._r = None
+
+    def allowed(self, provider: str) -> bool:
+        if provider not in ("vertex", "vertex-maas"):
+            return True
+        return self.usd < settings.vertex_spend_cap_usd
+
+    def add(self, provider: str, usd: float):
+        if provider not in ("vertex", "vertex-maas") or usd <= 0:
+            return
+        self.usd += usd
+        self._dirty += 1
+        if self._dirty >= 5 or self.usd >= settings.vertex_spend_cap_usd:
+            self.flush()
+
+    def flush(self):
+        self._dirty = 0
+        if self._r is not None:
+            try:
+                cur = float(self._r.get(self.REDIS_KEY) or 0)
+                if self.usd > cur:
+                    self._r.set(self.REDIS_KEY, self.usd)
+            except Exception:
+                pass
+        db.x("INSERT INTO provider_spend(provider,usd) VALUES('vertex_total',?) "
+             "ON CONFLICT(provider) DO UPDATE SET usd=excluded.usd", (self.usd,))
+
+
+spend_cap = SpendCap()
+
+
+def available_providers() -> list[str]:
+    out = []
+    now = time.monotonic()
+    for p in catalog.ALL_PROVIDERS:
+        if not catalog.provider_configured(p):
+            continue
+        if breakers[p].hard_disabled_until > now:
+            continue
+        if not spend_cap.allowed(p):
+            continue
+        out.append(p)
+    return out
+
+
+# ---------------------------------------------------------------- candidate selection
+def est_cost(model: Model, tokens_in: int, max_out: int) -> float:
+    return model.price_in * tokens_in + model.price_out * max_out
+
+
+def candidates(requested: str, policy: str, tokens_in: int, max_out: int, needs_tools: bool,
+               needs_schema: bool) -> tuple[list[tuple[Model, Deployment]], str]:
+    """Ordered (model, deployment) failover chain. Returns (chain, resolved_policy)."""
+    model = MODELS.get(requested)
+    usable = set(available_providers())
+    if model is not None:
+        # explicit model: its own deployments first, then same-policy fallbacks of other models
+        chain = [(model, d) for d in model.deployments if d.provider in usable]
+        pool_policy = "best_quality" if model.quality >= 80 else "cheapest"
+        rest = _policy_chain(pool_policy, tokens_in, max_out, needs_tools, needs_schema, usable, exclude=model.name)
+        if model.vendor == "mock":
+            rest = []
+        return chain + rest, "explicit"
+    pol = policy if policy in POLICY_POOLS else "cheapest"
+    return _policy_chain(pol, tokens_in, max_out, needs_tools, needs_schema, usable), pol
+
+
+def _policy_chain(policy, tokens_in, max_out, needs_tools, needs_schema, usable, exclude=None):
+    models = [MODELS[n] for n in POLICY_POOLS[policy] if n != exclude]
+    models = [m for m in models if (m.tools or not needs_tools) and (m.json_schema or not needs_schema)]
+    if policy == "cheapest":
+        models.sort(key=lambda m: est_cost(m, tokens_in, max_out))
+    elif policy == "fastest":
+        models.sort(key=lambda m: min((h(d, m).score() for d in m.deployments if d.provider in usable), default=1e12))
+    elif policy == "best_quality":
+        models.sort(key=lambda m: -m.quality)
+    chain = []
+    for m in models:
+        deps = [d for d in m.deployments if d.provider in usable]
+        deps.sort(key=lambda d: h(d, m).score())
+        chain.extend((m, d) for d in deps)
+    # interleave so that a provider failure doesn't walk through every model of the same provider first
+    return _diversify(chain)
+
+
+def _diversify(chain):
+    """Keep order but ensure the 2nd candidate is on a different provider than the 1st."""
+    if len(chain) < 3:
+        return chain
+    first = chain[0]
+    for i in range(1, len(chain)):
+        if chain[i][1].provider != first[1].provider:
+            if i != 1:
+                chain.insert(1, chain.pop(i))
+            break
+    return chain
+
+
+def full_jitter(attempt: int, base=0.1, cap=1.5) -> float:
+    return random.uniform(0, min(cap, base * (2 ** attempt)))
+
+
+def pick_ab(ab: dict | None, session: str | None) -> tuple[str | None, str | None]:
+    """A/B routing: {"experiment": "x", "variants": {"a": {"model":..,"weight":50}, ...}} sticky by session."""
+    if not ab or not ab.get("variants"):
+        return None, None
+    import hashlib
+    key = session or str(random.random())
+    bucket = int(hashlib.md5(key.encode()).hexdigest()[:8], 16) % 100
+    acc = 0
+    for name, v in ab["variants"].items():
+        acc += int(v.get("weight", 0))
+        if bucket < acc:
+            return f"{ab.get('experiment', 'ab')}:{name}", v.get("model")
+    return None, None
+
+
+def status() -> dict:
+    out = {}
+    for p in catalog.ALL_PROVIDERS:
+        if not catalog.provider_configured(p):
+            continue
+        out[p] = breakers[p].snapshot()
+        out[p]["deployments"] = {
+            f"{d.upstream_model}": {"ewma_ttft_ms": round(x.ewma_ttft, 1), "inflight": x.inflight}
+            for d, x in health.items() if d.provider == p
+        }
+    out["vertex_spend_usd"] = round(spend_cap.usd, 4)
+    out["vertex_spend_cap_usd"] = settings.vertex_spend_cap_usd
+    return out
+
+
+async def probe_providers():
+    """Startup probe: a 1-token request per real provider. Credentials or billing failures
+    (401/402/403) hard-disable the provider, so it's left out of routing and /api/eval/providers."""
+    from .providers import UpstreamError, complete
+    body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
+    probes = {}
+    for m in MODELS.values():
+        for d in m.deployments:
+            if d.provider != "mock" and d.provider not in probes and catalog.provider_configured(d.provider):
+                probes[d.provider] = d
+
+    async def one(p, d):
+        try:
+            await complete(p, d.upstream_model, body, set())
+            return p, "ok"
+        except UpstreamError as e:
+            if e.kind == "provider_fatal":
+                breakers[p].failure(hard=True)
+            return p, f"{e.status} {e.message[:80]}"
+        except Exception as e:
+            return p, f"error {e}"
+
+    res = await asyncio.gather(*(one(p, d) for p, d in probes.items()))
+    for p, r in res:
+        print(f"provider probe {p}: {r}")
+
+
+async def sleep_backoff(attempt: int, retry_after: float | None):
+    d = full_jitter(attempt)
+    if retry_after:
+        d = max(d, retry_after)
+    await asyncio.sleep(d)

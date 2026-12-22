@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tomato AI Platform · Admin</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#262b36; --text:#e6e8ee; --mut:#8b93a7; --acc:#e5484d; --ok:#3fb950; --warn:#d29922; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:16px; padding:12px 20px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:2; }
+  header h1 { font-size:16px; margin:0; } header h1 span { color:var(--acc); }
+  nav button { background:none; border:none; color:var(--mut); padding:6px 10px; cursor:pointer; font-size:14px; border-radius:6px; }
+  nav button.on, nav button:hover { color:var(--text); background:var(--panel); }
+  main { padding:20px; max-width:1400px; margin:0 auto; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .kpi .v { font-size:24px; font-weight:600; } .kpi .l { color:var(--mut); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  .row2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:12px; } @media (max-width:900px){ .row2 { grid-template-columns:1fr; } }
+  table { width:100%; border-collapse:collapse; font-size:13px; } th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--mut); font-weight:500; }
+  input, select, textarea { background:#0c0e12; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:inherit; }
+  textarea { width:100%; min-height:110px; font-family:ui-monospace,Consolas,monospace; font-size:12px; }
+  button.b { background:var(--acc); color:white; border:none; border-radius:6px; padding:7px 12px; cursor:pointer; font-weight:500; }
+  button.s { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 10px; cursor:pointer; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; background:#222833; color:var(--mut); }
+  .pill.ok { background:#12341d; color:var(--ok); } .pill.bad { background:#3d1416; color:#ff7b7f; } .pill.w { background:#3a2c0b; color:var(--warn); }
+  .mut { color:var(--mut); } h2 { font-size:15px; margin:0 0 10px; } h3 { font-size:13px; margin:0 0 8px; color:var(--mut); font-weight:500; }
+  pre { white-space:pre-wrap; word-break:break-word; font-size:12px; margin:0; font-family:ui-monospace,Consolas,monospace; }
+  .flex { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .hide { display:none; } .msg { padding:8px 10px; border-radius:8px; margin:6px 0; background:#0c0e12; border:1px solid var(--line); }
+  .msg.tool { border-left:3px solid var(--warn); } .msg.assistant { border-left:3px solid var(--ok); } .msg.user { border-left:3px solid #58a6ff; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>●</span> Tomato AI Platform</h1>
+  <nav id="nav"></nav>
+  <div style="margin-left:auto" class="flex"><span class="mut">admin token</span><input id="tok" size="14" type="password"></div>
+</header>
+<main>
+  <section id="dashboard">
+    <div class="flex" style="margin-bottom:12px"><h2 style="margin:0">Overview</h2>
+      <select id="win"><option value="15">15 min</option><option value="60" selected>1 hour</option><option value="1440">24 hours</option><option value="10080">7 days</option></select>
+      <span class="mut" id="upd"></span></div>
+    <div class="grid" id="kpis"></div>
+    <div class="row2">
+      <div class="card"><h3>Latency p50 / p95 (ms) per minute</h3><canvas id="cLat" height="150"></canvas></div>
+      <div class="card"><h3>Spend by team (₹)</h3><canvas id="cSpend" height="150"></canvas></div>
+    </div>
+    <div class="row2">
+      <div class="card"><h3>Teams</h3><table id="tTeams"></table></div>
+      <div class="card"><h3>Providers: circuit breakers & health</h3><table id="tProv"></table></div>
+    </div>
+  </section>
+
+  <section id="teams" class="hide">
+    <div class="card"><h2>Create team</h2>
+      <div class="flex"><input id="nt_name" placeholder="name"><input id="nt_rpm" placeholder="rpm" size="6"><input id="nt_budget" placeholder="budget ₹" size="8">
+        <input id="nt_topics" placeholder="blocked topics (comma separated)" size="34">
+        <select id="nt_policy"><option>cheapest</option><option>fastest</option><option>best_quality</option></select>
+        <button class="b" onclick="createTeam()">Create</button></div>
+      <pre id="nt_out" class="mut" style="margin-top:8px"></pre></div>
+    <div class="card" style="margin-top:12px"><h2>Teams, keys, budgets & policies</h2><table id="tAllTeams"></table></div>
+  </section>
+
+  <section id="prompts" class="hide">
+    <div class="card"><h2>Prompt registry</h2><div id="plist"></div></div>
+    <div class="card" style="margin-top:12px"><h2>New version</h2>
+      <div class="flex"><input id="np_team" placeholder="team_id" size="18"><input id="np_slug" placeholder="slug"></div>
+      <textarea id="np_tpl" placeholder="Template, with {{variables}}"></textarea>
+      <button class="b" onclick="newVersion()">Save new version</button></div>
+  </section>
+
+  <section id="evals" class="hide">
+    <div class="card"><h2>Run an eval: prompt v1 vs v2 × 2 models</h2>
+      <div class="flex"><input id="ev_team" placeholder="team_id" size="18"><input id="ev_slug" value="refund-intent"><input id="ev_ds" value="refund-intents">
+        <input id="ev_models" value="gemini-3.1-flash-lite,gpt-oss-120b" size="32"><select id="ev_score"><option>exact</option><option>contains</option></select>
+        <button class="b" onclick="runEval()">Start run</button></div></div>
+    <div class="card" style="margin-top:12px"><h2>Runs</h2><div id="runs"></div></div>
+  </section>
+
+  <section id="traces" class="hide">
+    <div class="card"><div class="flex" style="margin-bottom:8px"><h2 style="margin:0">Traces</h2><input id="tr_parent" placeholder="conversation / parent trace id" size="30"><button class="s" onclick="loadTraces()">Filter</button></div>
+      <table id="tTraces"></table></div>
+  </section>
+
+  <section id="agent" class="hide">
+    <div class="card"><h2>Refund agent: runs only through the gateway</h2>
+      <div class="flex"><input id="ag_msg" size="80" value="Hi, order TMT-1002 arrived 48 minutes late and the fries were cold. Refund please, my number is 9123456780.">
+        <select id="ag_chaos"><option value="">no chaos</option></select><button class="b" onclick="runAgent()">Run</button></div>
+      <p class="mut">Orders: TMT-1001 … TMT-1005. With chaos on, the chosen provider is forced to fail for every call in the conversation, and the gateway fails over.</p>
+      <div id="ag_out"></div></div>
+  </section>
+
+  <section id="shadow" class="hide">
+    <div class="card"><h2>Shadow traffic: candidate model comparison</h2>
+      <div class="flex"><input id="sh_team" placeholder="team_id" size="18"><input id="sh_model" value="gpt-oss-120b"><input id="sh_pct" value="50" size="4"><span class="mut">%</span>
+        <button class="b" onclick="setShadow()">Enable shadow</button></div>
+      <table id="tShadow" style="margin-top:10px"></table></div>
+    <div class="card" style="margin-top:12px"><h2>A/B experiments (online metrics)</h2><table id="tAB"></table></div>
+  </section>
+</main>
+<script>
+const TABS = ["dashboard","teams","prompts","evals","traces","agent","shadow"];
+const $ = id => document.getElementById(id);
+$("tok").value = localStorage.getItem("tok") || "tomato-admin";
+$("tok").onchange = () => localStorage.setItem("tok", $("tok").value);
+$("nav").innerHTML = TABS.map(t => `<button data-t="${t}">${t[0].toUpperCase()+t.slice(1)}</button>`).join("");
+document.querySelectorAll("#nav button").forEach(b => b.onclick = () => show(b.dataset.t));
+function show(t){ TABS.forEach(x => $(x).classList.toggle("hide", x!==t)); document.querySelectorAll("#nav button").forEach(b=>b.classList.toggle("on", b.dataset.t===t));
+  ({dashboard:loadDash, teams:loadTeams, prompts:loadPrompts, evals:loadRuns, traces:loadTraces, shadow:loadShadow, agent:()=>{}})[t](); location.hash=t; }
+async function api(path, opts={}) { const r = await fetch(path, {...opts, headers:{"Content-Type":"application/json","X-Admin-Token":$("tok").value, ...(opts.headers||{})}});
+  if(!r.ok) throw new Error(r.status+" "+await r.text()); return r.json(); }
+const inr = v => "₹"+(v||0).toFixed(v<1?4:2), ms = v => v==null?"–":Math.round(v)+" ms", pct = v => ((v||0)*100).toFixed(1)+"%";
+const esc = s => String(s??"").replace(/[&<>]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+let cLat, cSpend;
+async function loadDash(){
+  const d = await api(`/api/dashboard?minutes=${$("win").value}`);
+  const k = [["Requests",d.requests],["Error rate",pct(d.error_rate)],["p50 latency",ms(d.latency_p50_ms)],["p95 latency",ms(d.latency_p95_ms)],
+    ["Gateway overhead p95",ms(d.overhead_p95_ms)],["Spend",inr(d.spend_inr)],["Cache hit rate",pct(d.cache_hit_rate)],["Fallback rate",pct(d.fallback_rate)],
+    ["Rejected (4xx)",d.rejected_4xx],["Traces dropped",d.trace_pipeline.traces_dropped_total]];
+  $("kpis").innerHTML = k.map(([l,v])=>`<div class="card kpi"><div class="l">${l}</div><div class="v">${v}</div></div>`).join("");
+  const labels = d.series.map(s=>new Date(s.ts*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}));
+  cLat && cLat.destroy(); cLat = new Chart($("cLat"), {type:"line", data:{labels, datasets:[{label:"p50",data:d.series.map(s=>s.p50_ms),borderColor:"#58a6ff",tension:.3},{label:"p95",data:d.series.map(s=>s.p95_ms),borderColor:"#e5484d",tension:.3}]},
+    options:{plugins:{legend:{labels:{color:"#8b93a7"}}},scales:{x:{ticks:{color:"#8b93a7"},grid:{color:"#262b36"}},y:{ticks:{color:"#8b93a7"},grid:{color:"#262b36"}}}}});
+  const teams = Object.entries(d.by_team).sort((a,b)=>b[1].spend_inr-a[1].spend_inr);
+  cSpend && cSpend.destroy(); cSpend = new Chart($("cSpend"), {type:"bar", data:{labels:teams.map(t=>t[1].name), datasets:[{label:"₹",data:teams.map(t=>t[1].spend_inr),backgroundColor:"#e5484d"}]},
+    options:{indexAxis:"y",plugins:{legend:{display:false}},scales:{x:{ticks:{color:"#8b93a7"},grid:{color:"#262b36"}},y:{ticks:{color:"#8b93a7"},grid:{display:false}}}}});
+  $("tTeams").innerHTML = `<tr><th>Team</th><th>Req</th><th>Err</th><th>p50</th><th>p95</th><th>Cache hits</th><th>Spend</th></tr>` + teams.map(([id,t])=>
+    `<tr><td>${esc(t.name)}<div class="mut">${id}</div></td><td>${t.requests}</td><td>${pct(t.error_rate)}</td><td>${ms(t.p50_ms)}</td><td>${ms(t.p95_ms)}</td><td>${t.cache_hits}</td><td>${inr(t.spend_inr)}</td></tr>`).join("");
+  const r = d.router; $("tProv").innerHTML = `<tr><th>Provider</th><th>Breaker</th><th>Err 30s</th><th>Trips</th><th>Requests (window)</th></tr>` +
+    Object.entries(r).filter(([k,v])=>typeof v==="object").map(([p,s])=>`<tr><td>${p}</td><td><span class="pill ${s.state==="closed"?"ok":s.state==="half_open"?"w":"bad"}">${s.state}</span></td><td>${pct(s.error_rate_30s)}</td><td>${s.trips}</td><td>${(d.by_provider[p]||{}).requests||0}</td></tr>`).join("") +
+    `<tr><td class="mut" colspan="5">Vertex spend $${r.vertex_spend_usd} / cap $${r.vertex_spend_cap_usd}</td></tr>`;
+  $("upd").textContent = "updated " + new Date().toLocaleTimeString();
+}
+$("win").onchange = loadDash;
+async function loadTeams(){
+  const ts = await api("/api/teams");
+  $("tAllTeams").innerHTML = `<tr><th>Team</th><th>RPM</th><th>Budget</th><th>Spent</th><th>Policy</th><th>Blocked topics</th><th>Cache</th><th>Keys</th><th></th></tr>` + ts.map(t=>
+   `<tr><td>${esc(t.name)}<div class="mut">${t.id}</div></td><td><input size="5" value="${t.rpm}" id="rpm_${t.id}"></td><td><input size="7" value="${t.budget_micro_inr/1e6}" id="bud_${t.id}"></td>
+    <td>${inr(t.usage.spent_micro_inr/1e6)}</td><td><input size="16" value='${esc(t.policy)}' id="pol_${t.id}"></td><td><input size="22" value="${esc(t.blocked_topics.join(", "))}" id="top_${t.id}"></td>
+    <td>thr <input size="4" value="${t.cache_threshold}" id="thr_${t.id}"> ttl <input size="5" value="${t.cache_ttl_s}" id="ttl_${t.id}"></td>
+    <td>${t.keys.map(k=>`<span class="pill ${k.active?"ok":""}">${k.prefix}</span>`).join(" ")} <button class="s" onclick="newKey('${t.id}')">+key</button></td>
+    <td><button class="s" onclick="saveTeam('${t.id}')">Save</button></td></tr>`).join("");
+}
+async function createTeam(){ const r = await api("/api/teams",{method:"POST",body:JSON.stringify({name:$("nt_name").value,rpm:+$("nt_rpm").value||undefined,budget_inr:+$("nt_budget").value||undefined,
+  blocked_topics:$("nt_topics").value.split(",").map(s=>s.trim()).filter(Boolean),policy:$("nt_policy").value})}); $("nt_out").textContent = JSON.stringify(r,null,1)+"\n(store the key now; only its hash is kept)"; loadTeams(); }
+async function saveTeam(id){ let pol = $("pol_"+id).value; try{ pol = JSON.parse(pol);}catch(e){}
+  await api(`/api/teams/${id}`,{method:"PATCH",body:JSON.stringify({rpm:+$("rpm_"+id).value,budget_inr:+$("bud_"+id).value,policy:pol,
+  blocked_topics:$("top_"+id).value.split(",").map(s=>s.trim()).filter(Boolean),cache_threshold:+$("thr_"+id).value,cache_ttl_s:+$("ttl_"+id).value})}); loadTeams(); }
+async function newKey(id){ const r = await api(`/api/teams/${id}/keys`,{method:"POST",body:"{}"}); alert("New key (shown once):\n"+r.api_key); loadTeams(); }
+async function loadPrompts(){
+  const ps = await api("/api/prompts");
+  $("plist").innerHTML = ps.map(p=>`<div class="card" style="margin-bottom:10px"><div class="flex"><b>${esc(p.slug)}</b><span class="mut">${p.team_id}</span>
+    ${Object.entries(p.aliases).map(([a,v])=>`<span class="pill ok">${a} → v${v}</span>`).join("")}</div>
+    <table><tr><th>v</th><th>Template</th><th>Vars</th><th>Notes</th><th></th></tr>${p.versions.map(v=>`<tr><td>v${v.version}</td><td><pre>${esc(v.template)}</pre></td><td>${esc(v.variables)}</td><td>${esc(v.notes)}</td>
+    <td>${p.aliases.production===v.version?'<span class="pill ok">live</span>':`<button class="s" onclick="promote('${p.team_id}','${p.slug}',${v.version})">Promote to production</button>`}</td></tr>`).join("")}</table></div>`).join("");
+  if(ps[0]){ $("np_team").value = $("np_team").value || ps[0].team_id; $("ev_team").value = $("ev_team").value || ps[0].team_id; $("sh_team").value = $("sh_team").value || ps[0].team_id; }
+}
+async function promote(team, slug, v){ await api("/api/prompts/promote",{method:"POST",body:JSON.stringify({team_id:team,slug,version:v,alias:"production"})}); loadPrompts(); }
+async function newVersion(){ await api("/api/prompts",{method:"POST",body:JSON.stringify({team_id:$("np_team").value,slug:$("np_slug").value,template:$("np_tpl").value})}); loadPrompts(); }
+async function runEval(){ if(!$("ev_team").value){ await loadPrompts(); }
+  await api("/api/evals/runs",{method:"POST",body:JSON.stringify({team_id:$("ev_team").value,prompt_slug:$("ev_slug").value,dataset:$("ev_ds").value,versions:[1,2],
+  models:$("ev_models").value.split(",").map(s=>s.trim()),scoring:$("ev_score").value})}); loadRuns(); setTimeout(loadRuns, 8000); }
+async function loadRuns(){
+  if(!$("ev_team").value) try{ await loadPrompts(); }catch(e){}
+  const rs = await api("/api/evals/runs");
+  $("runs").innerHTML = rs.map(r=>{ const s=r.summary||{}; const vs=s.variants||{};
+    return `<div class="card" style="margin-bottom:10px"><div class="flex"><b>run #${r.id}</b><span class="pill ${r.status==="done"?"ok":r.status==="failed"?"bad":"w"}">${r.status}</span><span class="mut">${r.prompt_slug} on ${r.dataset}</span>
+    ${s.recommended?`<span class="pill ok">best: ${s.recommended}</span>`:""}</div>
+    <table><tr><th>Variant</th><th>Accuracy</th><th>p50</th><th>p95</th><th>₹ / 1k req</th><th>₹ total</th></tr>${Object.entries(vs).map(([k,v])=>`<tr><td>${k}</td><td>${pct(v.accuracy)}</td><td>${ms(v.latency_p50_ms)}</td><td>${ms(v.latency_p95_ms)}</td><td>${inr(v.cost_per_1k_inr)}</td><td>${inr(v.cost_total_inr)}</td></tr>`).join("")}</table>
+    ${(s.comparisons||[]).map(c=>`<div class="mut" style="margin-top:6px">${c.model}: ${c.b} − ${c.a} accuracy = ${c.diff>0?"+":""}${(c.diff*100||0).toFixed(1)} pts, 95% CI [${(c.ci95||[]).map(x=>(x*100).toFixed(1)).join(", ")}] ${c.significant?'<span class="pill ok">significant</span>':'<span class="pill">not significant</span>'}</div>`).join("")}
+    ${s.error?`<pre class="mut">${esc(s.error)}</pre>`:""}</div>`; }).join("") || '<p class="mut">No runs yet.</p>';
+  if(rs.some(r=>r.status!=="done" && r.status!=="failed")) setTimeout(()=>{ if(!$("evals").classList.contains("hide")) loadRuns(); }, 4000);
+}
+async function loadTraces(){
+  const p = $("tr_parent").value.trim();
+  const ts = await api(`/api/traces?limit=200${p?`&parent_id=${encodeURIComponent(p)}`:""}`);
+  $("tTraces").innerHTML = `<tr><th>Time</th><th>Team</th><th>Route</th><th>Provider / model</th><th>Tokens</th><th>₹</th><th>Latency</th><th>Overhead</th><th>Cache</th><th>Fallback</th><th>Status</th><th>Request (redacted)</th></tr>` +
+   ts.map(t=>`<tr><td>${new Date(t.ts*1000).toLocaleTimeString()}</td><td class="mut">${t.team_id}</td><td>${esc(t.route)}<div class="mut">${esc(t.policy)}</div></td><td>${esc(t.provider)}<div class="mut">${esc(t.served_model)}</div></td>
+   <td>${t.tokens_in}/${t.tokens_out}</td><td>${inr(t.cost_micro_inr/1e6)}</td><td>${ms(t.latency_ms)}</td><td>${t.overhead_ms?.toFixed(1)} ms</td><td>${esc(t.cache)}</td>
+   <td>${t.fallback?`<span class="pill w" title='${esc(JSON.stringify(t.attempts))}'>yes</span>`:""}</td><td><span class="pill ${t.status===200?"ok":"bad"}">${t.status}</span> ${esc(t.error||"")}</td>
+   <td><pre>${esc((t.request_redacted||"").slice(0,160))}</pre>${t.parent_id?`<a href="#" class="mut" onclick="$('tr_parent').value='${t.parent_id}';loadTraces();return false">conv ${t.parent_id.slice(0,14)}…</a>`:""}</td></tr>`).join("");
+}
+async function runAgent(){
+  $("ag_out").innerHTML = '<p class="mut">running…</p>';
+  const r = await api("/api/agent/run",{method:"POST",body:JSON.stringify({message:$("ag_msg").value, chaos:$("ag_chaos").value})});
+  $("ag_out").innerHTML = `<p class="mut">conversation ${r.conversation_id} · ${r.seconds}s</p>` + r.transcript.map(t=> t.role==="tool"
+     ? `<div class="msg tool"><b>tool ${t.name}</b> <span class="mut">${esc(JSON.stringify(t.args))}</span><pre>${esc(JSON.stringify(t.result))}</pre></div>`
+     : `<div class="msg ${t.role}"><b>${t.role}</b> ${t.model?`<span class="mut">${t.model}</span>`:""}<div>${esc(t.content)}</div></div>`).join("") +
+    `<h3 style="margin-top:12px">Gateway traces for this conversation</h3><table><tr><th>Provider</th><th>Model</th><th>Tokens</th><th>₹</th><th>Latency</th><th>Fallback / attempts</th></tr>${r.traces.map(t=>
+     `<tr><td>${t.provider}</td><td>${t.served_model}</td><td>${t.tokens_in}/${t.tokens_out}</td><td>${inr(t.cost_micro_inr/1e6)}</td><td>${ms(t.latency_ms)}</td><td><pre>${esc(t.attempts)}</pre></td></tr>`).join("")}</table>`;
+}
+async function loadShadow(){
+  if(!$("sh_team").value) try{ await loadPrompts(); }catch(e){}
+  const s = await api("/api/shadow/report");
+  $("tShadow").innerHTML = `<tr><th>Team</th><th>Primary</th><th>Shadow</th><th>n</th><th>Agreement</th><th>Mean similarity</th><th>Latency primary/shadow</th><th>Cost primary/shadow</th><th>Projected savings</th></tr>` +
+    s.map(r=>`<tr><td class="mut">${r.team_id}</td><td>${r.primary_model}</td><td>${r.shadow_model}</td><td>${r.n}</td><td>${pct(r.agreement_rate)}</td><td>${(r.mean_similarity||0).toFixed(3)}</td>
+    <td>${ms(r.primary_latency_ms)} / ${ms(r.shadow_latency_ms)}</td><td>${inr(r.primary_cost_micro_inr/1e6)} / ${inr(r.shadow_cost_micro_inr/1e6)}</td><td>${r.projected_savings_pct??"–"}%</td></tr>`).join("");
+  const ab = await api("/api/experiments");
+  $("tAB").innerHTML = `<tr><th>Experiment:variant</th><th>Model</th><th>n</th><th>p95</th><th>₹/req</th><th>Errors</th></tr>` + ab.map(r=>`<tr><td>${r.experiment}</td><td>${r.served_model}</td><td>${r.n}</td><td>${ms(r.p95_ms)}</td><td>${inr(r.cost_per_req_inr)}</td><td>${r.errors}</td></tr>`).join("");
+}
+async function setShadow(){ await api(`/api/teams/${$("sh_team").value}`,{method:"PATCH",body:JSON.stringify({shadow_model:$("sh_model").value,shadow_pct:+$("sh_pct").value})}); loadShadow(); }
+fetch("/api/eval/providers").then(r=>r.json()).then(d=>{ $("ag_chaos").innerHTML += d.providers.map(p=>`<option value="${p}">fail-provider=${p}</option>`).join(""); }).catch(()=>{});
+show(TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "dashboard");
+setInterval(()=>{ if(!$("dashboard").classList.contains("hide")) loadDash().catch(()=>{}); }, 10000);
+</script>
+</body>
+</html>
