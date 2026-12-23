@@ -32,6 +32,8 @@ def main():
     check("providers hook", len(providers) >= 2, str(providers))
     key = team()
     oc = OpenAI(base_url=f"{BASE}/v1", api_key=key)
+    ids = [m.id for m in oc.models.list().data]
+    check("models list (OpenAI SDK)", "auto" in ids and len(ids) >= 3, str(ids[:6]))
 
     t = time.time()
     r = oc.chat.completions.create(model="auto", messages=[{"role": "user", "content": "Reply with the single word: pong"}], max_tokens=50)

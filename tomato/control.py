@@ -16,7 +16,7 @@ api = APIRouter()
 
 
 def admin(x_admin_token: str = Header(default=""), token: str = ""):
-    if (x_admin_token or token) != settings.admin_token:
+    if settings.admin_auth and (x_admin_token or token) != settings.admin_token:
         raise HTTPException(401, "admin token required (X-Admin-Token)")
 
 

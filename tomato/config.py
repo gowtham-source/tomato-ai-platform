@@ -53,8 +53,8 @@ class Settings:
     xai_api_key = os.getenv("XAI_API_KEY", "")
     # thinking models default to this effort unless the caller sets reasoning_effort ("" = provider default)
     default_reasoning_effort = os.getenv("DEFAULT_REASONING_EFFORT", "low")
-    # inject the admin token into /admin so the console opens pre-authenticated (demo convenience)
-    admin_ui_preload_token = os.getenv("ADMIN_UI_PRELOAD_TOKEN", "true").lower() in ("1", "true", "yes")
+    # admin API / console / MCP auth. Off for the demo deployment; set ADMIN_AUTH=true to require ADMIN_TOKEN.
+    admin_auth = os.getenv("ADMIN_AUTH", "false").lower() in ("1", "true", "yes")
     google_credentials = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "")
     vertex_spend_cap_usd = float(os.getenv("VERTEX_SPEND_CAP_USD", "20"))
     usd_inr = float(os.getenv("USD_INR", "92.35"))

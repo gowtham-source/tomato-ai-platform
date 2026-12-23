@@ -1,5 +1,8 @@
 # Tomato AI Platform: the LLM gateway 40 teams ship on
 
+**Live:** https://tomato-ai-platform-n9dx.onrender.com (launch page with architecture, coverage and test results) ·
+[admin console](https://tomato-ai-platform-n9dx.onrender.com/admin)
+
 An OpenAI-compatible LLM gateway with routing, fallbacks, circuit breakers, budgets, a semantic
 cache, guardrails, a prompt registry, evals, async tracing and a dashboard. A real refund agent
 runs on top of it to prove it works.
@@ -49,7 +52,8 @@ so any number of gateway replicas share them.
 | Hook | Behaviour |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-compatible: `stream: true` (SSE, `stream_options.include_usage`), `tools` / `tool_choice`, streamed tool-call deltas, `response_format` (json_schema). Bearer key. |
-| `X-Tomato-Chaos: fail-provider=<name>` | Before any socket opens, the gateway raises a synthetic retryable 503 for that provider, so the real failover chain runs. Chaos failures **never** touch the shared circuit breaker. |
+| `GET /v1/models` | OpenAI-shaped model list: `auto` plus every model with at least one live provider. |
+| `X-Tomato-Chaos: fail-provider=<name>` | Before any socket opens, the gateway raises a synthetic retryable 503 for that provider, so the real failover chain runs. Chaos failures **never** touch the shared circuit breaker, and chaos requests skip the semantic cache, so failover really runs. |
 | `POST /api/eval/team` `{rpm, budget_inr, blocked_topics}` | Creates a team plus one key and returns `{"api_key"}` (and `team_id`). Requires `ENABLE_EVAL_HOOKS=true`. |
 | `GET /api/eval/providers` | `{"providers": [...]}`: configured providers that passed the startup probe (exactly what the chaos header accepts). |
 | `"model": "auto"` (or any unknown name) | Routed by the team's policy: `cheapest`, `fastest` or `best_quality`, optionally per route (`X-Tomato-Route`). |
@@ -64,7 +68,7 @@ Errors are OpenAI-shaped: `401 invalid_api_key`, `429 rate_limit_exceeded` (with
 
 ## Results (measured)
 
-**Live contract suite** (`tests/e2e_live.py`, real Vertex providers): **20/20 pass**. It covers the provider hook,
+**Live contract suite** (`tests/e2e_live.py`, real Vertex providers, run against the public Render deployment): **20/20 pass**. It covers the provider hook,
 non-stream and stream, tool calls (stream and non-stream, via the OpenAI SDK), chaos on every provider × stream
 mode, chaos on an explicit model's provider, RPM 429, budget 429, semantic blocked topics, PII absent from traces,
 L1 exact hit, L2 semantic hit (MRL-verified), cross-team isolation, *no wrong answer* (Kerala ≠ Karnataka), and
@@ -116,11 +120,15 @@ by `tool_call.id` (bounded LRU) and re-injects them upstream, so unmodified Open
 - The same model is deployed on several providers (Gemini on Vertex *and* AI Studio), so failover can keep the model.
 - Retries: 1 retry on the same deployment with **full jitter** (100 ms base, 1.5 s cap). `Retry-After` > 2 s goes straight
   to failover. A per-provider **retry budget** (≤ 20% of traffic) prevents retry storms. Error classes: 429/5xx/timeouts
-  are retried, then failed over. 401/402/403 hard-disable the provider for 10 minutes. 404 (model not on that provider)
+  are retried, then failed over. 401/402/403 hard-disable the provider; a background re-probe every 5 minutes re-admits it only once a real call succeeds (no flapping). 404 (model not on that provider)
   fails over with no breaker penalty. Other 4xx fail fast.
 - **Streaming failover**: HTTP 200 is only committed once the upstream yields its first real chunk, so any pre-first-byte
   failure (including chaos) fails over invisibly. A mid-stream failure emits a terminal SSE error frame and bills the
   tokens already streamed.
+- **Reasoning-effort governor**: thinking models (Gemini 3.x Flash/Pro, Gemini 2.5 Flash, gpt-oss) default to
+  `reasoning_effort=low` unless the caller sets it (`DEFAULT_REASONING_EFFORT`). Measured on the agent's tool-calling
+  turns: gemini-3.8-flash went from 3.5 s average (up to 7.8 s, TTFT 3.4 s) to ~1.9 s per call, still choosing the right tool.
+  The gateway's own overhead on those calls is 1–3 ms.
 - Startup probe: a 1-token call per provider. Billing or credential failures drop the provider from routing *and* from
   `/api/eval/providers`. (Our AI Studio key returns 402 "credits depleted", so it is auto-excluded.)
 
@@ -218,7 +226,7 @@ errors; client 4xx ignored). It **opens** at ≥ 50% failures with ≥ 10 calls,
 **OPEN**: the router skips the provider instantly. Cooldown is 30 s, doubling up to 120 s on repeated trips.
 **HALF_OPEN**: once the cooldown expires, at most **3 concurrent probe requests** are let through. 3 successes close it
 (the window resets and Peak-EWMA eases traffic back). Any probe failure re-opens it with a doubled cooldown.
-401/402/403 **hard-disable** the provider for 10 min. Chaos-header failures are tagged and **never** change breaker
+401/402/403 **hard-disable** the provider until the 5-minute re-probe succeeds. Chaos-header failures are tagged and **never** change breaker
 state, so a grader's single-request chaos can't take a provider out for everyone. If every candidate is open, the
 request still gets a 503 with full attempt details in the trace (panic routing is on the roadmap).
 
@@ -246,15 +254,18 @@ memory** if the trace backlog and the limiter share an instance: separate them a
 ## Deployment (Render)
 
 `render.yaml` is a Blueprint: a Docker web service plus a free Key Value instance. The static embedding model is baked
-into the image. Secrets: `VERTEX_SA_JSON` (the full service-account JSON), optional `GEMINI_API_KEY`, and a generated
-`ADMIN_TOKEN`. Set `plan: starter` during grading to avoid free-tier cold starts.
+into the image. Secrets: `VERTEX_SA_JSON` (the full service-account JSON), optional `GEMINI_API_KEY` and `XAI_API_KEY`, and a
+generated `ADMIN_TOKEN`. `ADMIN_AUTH=false` (demo default) leaves the admin console, admin API and MCP open; set it to
+`true` to require `ADMIN_TOKEN`. CI (`.github/workflows/ci.yml`) runs the unit tests on every push. Set `plan: starter` during grading to avoid free-tier cold starts.
 
 ## Honest limitations & next steps
 - **Language**: the research doc recommended Go for the data plane. We built in Python (FastAPI) to ship every
   requirement in one day. The hot-path design (in-process state, one Lua round trip, no blocking I/O) carries straight
   over to Go when needed.
 - **Provider diversity**: all live traffic goes through Google Cloud: Vertex Gemini, plus Vertex Model-as-a-Service
-  for OpenAI's gpt-oss-120b and Gemma 4. These are separate endpoint pools, quotas and model vendors, but one cloud
+  for OpenAI's gpt-oss-120b, Gemma 4 and xAI's Grok 4.20. The native xAI adapter (`grok-4.20` with Vertex as its
+  second deployment, `grok-4.1-fast`) and the AI Studio adapter are built and probed, and are excluded only because
+  those accounts currently have no credits; they re-enter routing automatically once billing works. These are separate endpoint pools, quotas and model vendors, but one cloud
   account. The adapter layer is provider-agnostic. Adding Groq, OpenAI or Anthropic is a catalog entry, plus a format
   converter for Anthropic.
 - Single-replica defaults (in-memory limiter and cache, SQLite trace store). The Redis limiter, Redis Streams trace

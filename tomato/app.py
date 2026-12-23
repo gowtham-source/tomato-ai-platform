@@ -54,12 +54,10 @@ if ROLE in ("all", "control"):
 
     @app.get("/")
     async def root():
-        return RedirectResponse("/admin")
+        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
     @app.get("/admin")
     async def admin_ui():
-        if not settings.admin_ui_preload_token:
-            return FileResponse(STATIC / "admin.html")
         html = (STATIC / "admin.html").read_text(encoding="utf-8")
-        inject = f"<script>window.TOMATO_ADMIN_TOKEN={json.dumps(settings.admin_token)};</script>"
+        inject = f"<script>window.TOMATO_ADMIN_AUTH={json.dumps(settings.admin_auth)};</script>"
         return HTMLResponse(html.replace("<head>", "<head>" + inject, 1), headers={"Cache-Control": "no-store"})

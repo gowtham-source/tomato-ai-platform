@@ -141,6 +141,16 @@ class Ctx:
         self.usage_estimated = False
 
 
+@api.get("/v1/models")
+async def list_models():
+    """OpenAI-compatible model list: models with at least one live provider, plus the policy alias."""
+    live = set(router.available_providers())
+    data = [{"id": "auto", "object": "model", "created": 0, "owned_by": "tomato-router"}]
+    data += [{"id": m.name, "object": "model", "created": 0, "owned_by": m.vendor}
+             for m in MODELS.values() if m.vendor != "mock" and any(d.provider in live for d in m.deployments)]
+    return {"object": "list", "data": data}
+
+
 @api.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     ctx = Ctx()

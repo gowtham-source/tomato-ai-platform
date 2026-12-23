@@ -35,7 +35,7 @@
 </head>
 <body>
 <header>
-  <h1><span>●</span> Tomato AI Platform</h1>
+  <h1><a href="/" style="color:inherit;text-decoration:none"><span>●</span> Tomato AI Platform</a></h1>
   <nav id="nav"></nav>
   <div style="margin-left:auto" class="flex"><span class="mut">admin token</span><input id="tok" size="14" type="password"></div>
 </header>
@@ -105,7 +105,8 @@
 <script>
 const TABS = ["dashboard","teams","prompts","evals","traces","agent","shadow"];
 const $ = id => document.getElementById(id);
-$("tok").value = window.TOMATO_ADMIN_TOKEN || localStorage.getItem("tok") || "tomato-admin";
+$("tok").value = localStorage.getItem("tok") || "";
+if (window.TOMATO_ADMIN_AUTH === false) $("tok").parentElement.classList.add("hide");
 $("tok").onchange = () => localStorage.setItem("tok", $("tok").value);
 $("nav").innerHTML = TABS.map(t => `<button data-t="${t}">${t[0].toUpperCase()+t.slice(1)}</button>`).join("");
 document.querySelectorAll("#nav button").forEach(b => b.onclick = () => show(b.dataset.t));

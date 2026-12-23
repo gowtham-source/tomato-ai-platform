@@ -2,7 +2,7 @@
 
 Tools: top_teams_by_spend, team_spend, provider_reliability, slowest_routes, eval_run_summary.
 Example question: "which team spent the most yesterday?" -> top_teams_by_spend(period="yesterday").
-Auth: Authorization: Bearer <ADMIN_TOKEN>.
+Auth: Authorization: Bearer <ADMIN_TOKEN> when ADMIN_AUTH=true (open otherwise).
 """
 import datetime as dt
 import json
@@ -85,7 +85,7 @@ def call_tool(name: str, args: dict):
 @api.post("/mcp")
 async def mcp(request: Request):
     authz = request.headers.get("authorization", "")
-    if authz != f"Bearer {settings.admin_token}":
+    if settings.admin_auth and authz != f"Bearer {settings.admin_token}":
         return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "unauthorized"}}, status_code=401)
     msg = await request.json()
     mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
