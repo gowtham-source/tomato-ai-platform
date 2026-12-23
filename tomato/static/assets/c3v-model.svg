@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1012" viewBox="0 0 2000 1012" font-family="Inter, &#x27;Segoe UI&#x27;, system-ui, -apple-system, sans-serif" role="img" aria-label="C3V · Cascade Conformal Cache Verifier">
+<title>C3V · Cascade Conformal Cache Verifier</title>
+<defs><marker id="h" orient="auto" markerWidth="5" markerHeight="5" refX="2" refY="2" overflow="visible"><path d="M0 0 L4 2 L0 4 Z" fill="#8b93a7"/></marker></defs>
+<rect width="2000" height="1012" fill="#0f1115"/>
+<text x="64" y="94" font-size="30" font-weight="700" fill="#e6e8ee">C3V · Cascade Conformal Cache Verifier</text>
+<text x="64" y="130" font-size="15" fill="#8b93a7">A 70k-parameter model that decides whether a cached answer is safe to reuse. Runs on CPU in 0.3–1.3 ms, between the static-embedding lookup and the network verifier.</text>
+<rect x="64" y="168" width="1872" height="460" rx="14" fill="#14171e" stroke="#262b36"/>
+<text x="88" y="196" font-size="12" font-weight="700" letter-spacing="1" fill="#8b93a7">ONLINE · EVERY CACHE CANDIDATE, CPU</text>
+<rect x="64" y="676" width="1872" height="212" rx="14" fill="#14171e" stroke="#262b36"/>
+<text x="88" y="704" font-size="12" font-weight="700" letter-spacing="1" fill="#8b93a7">OFFLINE · TRAINING AND CALIBRATION ON A CPU RESEARCH BOX</text>
+<path d="M 296 404 L 344 404" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round"/>
+<path d="M 344 268 L 344 540" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round"/>
+<path d="M 344 268 L 387 268" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 344 404 L 387 404" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 344 540 L 387 540" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 672 268 L 720 268" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round"/>
+<path d="M 672 404 L 720 404" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round"/>
+<path d="M 672 540 L 720 540" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round"/>
+<path d="M 720 268 L 720 540" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round"/>
+<path d="M 720 404 L 763 404" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 968 404 L 1059 404" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1304 404 L 1395 404" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1488 336 L 1488 268" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round"/>
+<path d="M 1488 268 L 1651 268" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1576 404 L 1651 404" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1488 472 L 1488 540" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round"/>
+<path d="M 1488 540 L 1651 540" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 376 788 L 467 788" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 672 788 L 763 788" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 968 788 L 1059 788" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1304 788 L 1395 788" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1184 720 L 1184 477" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" stroke-dasharray="6 6" marker-end="url(#h)"/>
+<rect x="96" y="336" width="200" height="136" rx="10" fill="#171a21" stroke="#c9d1d9" stroke-width="1.5"/>
+<text x="112" y="373" font-size="15" font-weight="700" fill="#e6e8ee">Candidate pair</text>
+<text x="112" y="391" font-size="13" fill="#aab2c0">cached query A</text>
+<text x="112" y="409" font-size="13" fill="#aab2c0">incoming query B</text>
+<text x="112" y="427" font-size="13" fill="#aab2c0">same team and slots,</text>
+<text x="112" y="445" font-size="13" fill="#aab2c0">static cosine ≥ 0.80</text>
+<rect x="392" y="212" width="280" height="112" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="408" y="255" font-size="15" font-weight="700" fill="#e6e8ee">Vector interactions</text>
+<text x="408" y="273" font-size="13" fill="#aab2c0">u ⊙ v and |u − v| over</text>
+<text x="408" y="291" font-size="13" fill="#aab2c0">256-d static embeddings (512)</text>
+<rect x="392" y="348" width="280" height="112" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="408" y="391" font-size="15" font-weight="700" fill="#e6e8ee">Scalar features (30)</text>
+<text x="408" y="409" font-size="13" fill="#aab2c0">Matryoshka cosines 32/64/128/256,</text>
+<text x="408" y="427" font-size="13" fill="#aab2c0">lexical overlap, slot mismatches</text>
+<rect x="392" y="484" width="280" height="112" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="408" y="527" font-size="15" font-weight="700" fill="#e6e8ee">Residual token alignment</text>
+<text x="408" y="545" font-size="13" fill="#aab2c0">embeds only the words that differ;</text>
+<text x="408" y="563" font-size="13" fill="#aab2c0">word-order agreement</text>
+<rect x="768" y="336" width="200" height="136" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="784" y="391" font-size="15" font-weight="700" fill="#e6e8ee">542-d feature vector</text>
+<text x="784" y="409" font-size="13" fill="#aab2c0">standardised with the</text>
+<text x="784" y="427" font-size="13" fill="#aab2c0">training mean and sd</text>
+<rect x="1064" y="336" width="240" height="136" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="1080" y="373" font-size="15" font-weight="700" fill="#e6e8ee">MLP 542 → 128 → 1</text>
+<text x="1080" y="391" font-size="13" fill="#aab2c0">temperature-scaled score s</text>
+<text x="1080" y="409" font-size="13" fill="#aab2c0">69.6k params · 279 KB</text>
+<text x="1080" y="427" font-size="13" fill="#aab2c0">0.3–1.3 ms per pair, CPU</text>
+<text x="1080" y="445" font-size="13" fill="#aab2c0">numpy only, no GPU</text>
+<polygon points="1488.0,336 1576,404.0 1488.0,472 1400,404.0" fill="#c9303a"/>
+<text x="1488.0" y="409.0" font-size="15" font-weight="700" fill="#ffffff" text-anchor="middle">score s</text>
+<rect x="1656" y="212" width="248" height="112" rx="10" fill="#171a21" stroke="#8b93a7" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="1672" y="246" font-size="15" font-weight="700" fill="#e6e8ee">Accept locally</text>
+<text x="1672" y="264" font-size="13" fill="#aab2c0">s ≥ τ_hi, LTT-certified</text>
+<text x="1672" y="282" font-size="13" fill="#aab2c0">(not certified yet:</text>
+<text x="1672" y="300" font-size="13" fill="#aab2c0">needs real traffic)</text>
+<rect x="1656" y="348" width="248" height="112" rx="10" fill="#171a21" stroke="#3fb950" stroke-width="1.5"/>
+<text x="1672" y="382" font-size="15" font-weight="700" fill="#e6e8ee">Escalate: middle band</text>
+<text x="1672" y="400" font-size="13" fill="#aab2c0">gemini-embedding ≥ 0.92</text>
+<text x="1672" y="418" font-size="13" fill="#aab2c0">AND s ≥ 0.65 (veto)</text>
+<text x="1672" y="436" font-size="13" fill="#aab2c0">→ 11× fewer wrong hits</text>
+<rect x="1656" y="484" width="248" height="112" rx="10" fill="#171a21" stroke="#3fb950" stroke-width="1.5"/>
+<text x="1672" y="518" font-size="15" font-weight="700" fill="#e6e8ee">Reject locally</text>
+<text x="1672" y="536" font-size="13" fill="#aab2c0">s &lt; τ_lo = 0.213 → miss</text>
+<text x="1672" y="554" font-size="13" fill="#aab2c0">skips the network call</text>
+<text x="1672" y="572" font-size="13" fill="#aab2c0">(~16% of candidates)</text>
+<rect x="96" y="720" width="280" height="136" rx="10" fill="#171a21" stroke="#d29922" stroke-width="1.5"/>
+<text x="112" y="757" font-size="15" font-weight="700" fill="#e6e8ee">Training data</text>
+<text x="112" y="775" font-size="13" fill="#aab2c0">10,195 Gemini-judged pairs:</text>
+<text x="112" y="793" font-size="13" fill="#aab2c0">would A&#x27;s answer be right for B?</text>
+<text x="112" y="811" font-size="13" fill="#aab2c0">+ 136k public pairs (PAWS,</text>
+<text x="112" y="829" font-size="13" fill="#aab2c0">QQP, MRPC, STS-B)</text>
+<rect x="472" y="720" width="200" height="136" rx="10" fill="#171a21" stroke="#d29922" stroke-width="1.5"/>
+<text x="488" y="766" font-size="15" font-weight="700" fill="#e6e8ee">Group split</text>
+<text x="488" y="784" font-size="13" fill="#aab2c0">70 / 15 / 15 by seed;</text>
+<text x="488" y="802" font-size="13" fill="#aab2c0">paraphrases of one query</text>
+<text x="488" y="820" font-size="13" fill="#aab2c0">never cross splits</text>
+<rect x="768" y="720" width="200" height="136" rx="10" fill="#171a21" stroke="#d29922" stroke-width="1.5"/>
+<text x="784" y="766" font-size="15" font-weight="700" fill="#e6e8ee">Train</text>
+<text x="784" y="784" font-size="13" fill="#aab2c0">AdamW, early stopping</text>
+<text x="784" y="802" font-size="13" fill="#aab2c0">domain weight × 10</text>
+<text x="784" y="820" font-size="13" fill="#aab2c0">temperature scaling</text>
+<rect x="1064" y="720" width="240" height="136" rx="10" fill="#171a21" stroke="#d29922" stroke-width="1.5"/>
+<text x="1080" y="757" font-size="15" font-weight="700" fill="#e6e8ee">Calibrate (LTT)</text>
+<text x="1080" y="775" font-size="13" fill="#aab2c0">Clopper-Pearson tests +</text>
+<text x="1080" y="793" font-size="13" fill="#aab2c0">Bonferroni over a grid</text>
+<text x="1080" y="811" font-size="13" fill="#aab2c0">→ τ_hi, τ_lo and veto</text>
+<text x="1080" y="829" font-size="13" fill="#aab2c0">shipped as c3v.npz</text>
+<rect x="1400" y="720" width="504" height="136" rx="10" fill="#171a21" stroke="#3fb950" stroke-width="1.5"/>
+<text x="1416" y="766" font-size="15" font-weight="700" fill="#e6e8ee">Held-out results (1,410 domain pairs)</text>
+<text x="1416" y="784" font-size="13" fill="#aab2c0">Wrong cache answers: 422 → 38 (11× fewer)</text>
+<text x="1416" y="802" font-size="13" fill="#aab2c0">Precision @ recall 0.5: 0.885 vs 0.451 for embedding cosine</text>
+<text x="1416" y="820" font-size="13" fill="#aab2c0">AUC 0.834 · static cosine 0.289 (anti-correlated)</text>
+<text x="1572.0" y="252" font-size="13" fill="#8b93a7" text-anchor="middle">s ≥ τ_hi</text>
+<text x="1616.0" y="388" font-size="13" fill="#8b93a7" text-anchor="middle">between</text>
+<text x="1572.0" y="564" font-size="13" fill="#8b93a7" text-anchor="middle">s &lt; τ_lo</text>
+<text x="1276.0" y="600" font-size="13" fill="#8b93a7" text-anchor="middle">weights + thresholds</text>
+<text x="64" y="937" font-size="13" font-weight="400" fill="#8b93a7">Labels are answer-equivalence, not paraphrase: two Gemini judge passes must agree. Full method and the negative result: research/README.md</text>
+</svg>

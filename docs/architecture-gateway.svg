@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1792" height="1012" viewBox="0 0 1792 1012" font-family="Inter, &#x27;Segoe UI&#x27;, system-ui, -apple-system, sans-serif" role="img" aria-label="Tomato AI Platform · gateway architecture">
+<title>Tomato AI Platform · gateway architecture</title>
+<defs><marker id="h" orient="auto" markerWidth="5" markerHeight="5" refX="2" refY="2" overflow="visible"><path d="M0 0 L4 2 L0 4 Z" fill="#8b93a7"/></marker></defs>
+<rect width="1792" height="1012" fill="#0f1115"/>
+<text x="64" y="94" font-size="30" font-weight="700" fill="#e6e8ee">Tomato AI Platform · gateway architecture</text>
+<text x="64" y="130" font-size="15" fill="#8b93a7">One OpenAI-compatible endpoint for 40 teams. The hot path runs in-process on CPU: p95 overhead 4.0 ms at 50 concurrent streams.</text>
+<rect x="344" y="168" width="1384" height="444" rx="14" fill="#14171e" stroke="#262b36"/>
+<text x="368" y="196" font-size="12" font-weight="700" letter-spacing="1" fill="#8b93a7">HOT PATH · IN-PROCESS, CPU ONLY</text>
+<rect x="64" y="660" width="1664" height="204" rx="14" fill="#14171e" stroke="#262b36"/>
+<text x="232" y="688" font-size="12" font-weight="700" letter-spacing="1" fill="#8b93a7">CONTROL PLANE &amp; STATE</text>
+<path d="M 296 276 L 371 276" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 576 276 L 651 276" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 856 276 L 931 276" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1136 276 L 1211 276" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1416 276 L 1491 276" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1596 340 L 1596 447" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1496 516 L 1421 516" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1216 516 L 1141 516" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 936 516 L 861 516" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 656 516 L 301 516" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1036 340 L 1036 447" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" stroke-dasharray="6 6" marker-end="url(#h)"/>
+<path d="M 196 580 L 196 699" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1036 580 L 1036 699" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1316 580 L 1316 699" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<path d="M 1496 768 L 1421 768" stroke="#8b93a7" stroke-width="2" fill="none" stroke-linecap="round" marker-end="url(#h)"/>
+<rect x="96" y="212" width="200" height="368" rx="10" fill="#171a21" stroke="#c9d1d9" stroke-width="1.5"/>
+<text x="112" y="347" font-size="15" font-weight="700" fill="#e6e8ee">40 teams&#x27; apps</text>
+<text x="112" y="365" font-size="13" fill="#aab2c0">OpenAI SDK, any language</text>
+<text x="112" y="383" font-size="13" fill="#aab2c0">Refund agent · graders</text>
+<text x="112" y="401" font-size="13" fill="#aab2c0">Bearer team API key</text>
+<text x="112" y="419" font-size="13" fill="#aab2c0"></text>
+<text x="112" y="437" font-size="13" fill="#aab2c0">→ /v1/chat/completions</text>
+<text x="112" y="455" font-size="13" fill="#aab2c0">← JSON or SSE stream</text>
+<rect x="376" y="212" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="392" y="245" font-size="15" font-weight="700" fill="#e6e8ee">Auth &amp; limits</text>
+<text x="392" y="263" font-size="13" fill="#aab2c0">API key → team policy</text>
+<text x="392" y="281" font-size="13" fill="#aab2c0">RPM limit (Redis)</text>
+<text x="392" y="299" font-size="13" fill="#aab2c0">INR budget reserved at</text>
+<text x="392" y="317" font-size="13" fill="#aab2c0">priciest model in chain</text>
+<rect x="656" y="212" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="672" y="245" font-size="15" font-weight="700" fill="#e6e8ee">Input guardrails</text>
+<text x="672" y="263" font-size="13" fill="#aab2c0">PII redaction: PAN,</text>
+<text x="672" y="281" font-size="13" fill="#aab2c0">Aadhaar, UPI, cards,</text>
+<text x="672" y="299" font-size="13" fill="#aab2c0">phones (incl. Hindi)</text>
+<text x="672" y="317" font-size="13" fill="#aab2c0">Blocked topics refused</text>
+<rect x="936" y="212" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="952" y="245" font-size="15" font-weight="700" fill="#e6e8ee">Semantic cache</text>
+<text x="952" y="263" font-size="13" fill="#aab2c0">L1 exact · L2 static</text>
+<text x="952" y="281" font-size="13" fill="#aab2c0">256-d + slot signature</text>
+<text x="952" y="299" font-size="13" fill="#aab2c0">C3V veto (≤ 1.3 ms)</text>
+<text x="952" y="317" font-size="13" fill="#aab2c0">gemini-embedding verify</text>
+<rect x="1216" y="212" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="1232" y="245" font-size="15" font-weight="700" fill="#e6e8ee">Router</text>
+<text x="1232" y="263" font-size="13" fill="#aab2c0">Team policy or model</text>
+<text x="1232" y="281" font-size="13" fill="#aab2c0">Breaker + Peak-EWMA</text>
+<text x="1232" y="299" font-size="13" fill="#aab2c0">Failover: 5xx, 429,</text>
+<text x="1232" y="317" font-size="13" fill="#aab2c0">timeout, chaos header</text>
+<rect x="1496" y="212" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="1512" y="245" font-size="15" font-weight="700" fill="#e6e8ee">Provider adapters</text>
+<text x="1512" y="263" font-size="13" fill="#aab2c0">OpenAI wire format</text>
+<text x="1512" y="281" font-size="13" fill="#aab2c0">Tool calls and thought</text>
+<text x="1512" y="299" font-size="13" fill="#aab2c0">signatures mapped</text>
+<text x="1512" y="317" font-size="13" fill="#aab2c0">Reasoning effort: low</text>
+<rect x="1496" y="452" width="200" height="128" rx="10" fill="#171a21" stroke="#8b93a7" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="1512" y="485" font-size="15" font-weight="700" fill="#e6e8ee">LLM providers</text>
+<text x="1512" y="503" font-size="13" fill="#aab2c0">Vertex Gemini 3.x</text>
+<text x="1512" y="521" font-size="13" fill="#aab2c0">Vertex MaaS: gpt-oss,</text>
+<text x="1512" y="539" font-size="13" fill="#aab2c0">Gemma 4, Grok 4.20</text>
+<text x="1512" y="557" font-size="13" fill="#aab2c0">xAI · AI Studio</text>
+<rect x="1216" y="452" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="1232" y="485" font-size="15" font-weight="700" fill="#e6e8ee">Output guardrails</text>
+<text x="1232" y="503" font-size="13" fill="#aab2c0">JSON schema repair</text>
+<text x="1232" y="521" font-size="13" fill="#aab2c0">Code-fence stripping</text>
+<text x="1232" y="539" font-size="13" fill="#aab2c0">Tool-call delta index</text>
+<text x="1232" y="557" font-size="13" fill="#aab2c0">PII redacted in traces</text>
+<rect x="936" y="452" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="952" y="485" font-size="15" font-weight="700" fill="#e6e8ee">Settle</text>
+<text x="952" y="503" font-size="13" fill="#aab2c0">Spend charged in INR</text>
+<text x="952" y="521" font-size="13" fill="#aab2c0">Cache write if schema-</text>
+<text x="952" y="539" font-size="13" fill="#aab2c0">valid, not time-bound</text>
+<text x="952" y="557" font-size="13" fill="#aab2c0">Trace emitted</text>
+<rect x="656" y="452" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
+<text x="672" y="485" font-size="15" font-weight="700" fill="#e6e8ee">Response</text>
+<text x="672" y="503" font-size="13" fill="#aab2c0">OpenAI-shaped JSON</text>
+<text x="672" y="521" font-size="13" fill="#aab2c0">or SSE stream</text>
+<text x="672" y="539" font-size="13" fill="#aab2c0">X-Tomato-* headers:</text>
+<text x="672" y="557" font-size="13" fill="#aab2c0">cost, cache, trace id</text>
+<rect x="96" y="704" width="200" height="128" rx="10" fill="#171a21" stroke="#58a6ff" stroke-width="1.5"/>
+<text x="112" y="737" font-size="15" font-weight="700" fill="#e6e8ee">Control-plane API</text>
+<text x="112" y="755" font-size="13" fill="#aab2c0">POST /api/eval/team</text>
+<text x="112" y="773" font-size="13" fill="#aab2c0">GET /api/eval/providers</text>
+<text x="112" y="791" font-size="13" fill="#aab2c0">Teams, keys, policies</text>
+<text x="112" y="809" font-size="13" fill="#aab2c0">Admin UI · launch page</text>
+<rect x="376" y="704" width="200" height="128" rx="10" fill="#171a21" stroke="#58a6ff" stroke-width="1.5"/>
+<text x="392" y="737" font-size="15" font-weight="700" fill="#e6e8ee">Prompts &amp; evals</text>
+<text x="392" y="755" font-size="13" fill="#aab2c0">Versioned templates</text>
+<text x="392" y="773" font-size="13" fill="#aab2c0">Aliases (production)</text>
+<text x="392" y="791" font-size="13" fill="#aab2c0">Eval runs: models ×</text>
+<text x="392" y="809" font-size="13" fill="#aab2c0">prompt versions</text>
+<rect x="656" y="704" width="200" height="128" rx="10" fill="#171a21" stroke="#58a6ff" stroke-width="1.5"/>
+<text x="672" y="737" font-size="15" font-weight="700" fill="#e6e8ee">Refund agent</text>
+<text x="672" y="755" font-size="13" fill="#aab2c0">POST /api/agent/run</text>
+<text x="672" y="773" font-size="13" fill="#aab2c0">4 tools on orders DB</text>
+<text x="672" y="791" font-size="13" fill="#aab2c0">Calls /v1 like a team</text>
+<text x="672" y="809" font-size="13" fill="#aab2c0">Prompt v2 from registry</text>
+<rect x="936" y="704" width="200" height="128" rx="10" fill="#171a21" stroke="#58a6ff" stroke-width="1.5"/>
+<text x="952" y="737" font-size="15" font-weight="700" fill="#e6e8ee">Redis</text>
+<text x="952" y="755" font-size="13" fill="#aab2c0">RPM + budget counters</text>
+<text x="952" y="773" font-size="13" fill="#aab2c0">Vertex spend cap ($70)</text>
+<text x="952" y="791" font-size="13" fill="#aab2c0">Control-plane mirror:</text>
+<text x="952" y="809" font-size="13" fill="#aab2c0">keys survive restarts</text>
+<rect x="1216" y="704" width="200" height="128" rx="10" fill="#171a21" stroke="#58a6ff" stroke-width="1.5"/>
+<text x="1232" y="737" font-size="15" font-weight="700" fill="#e6e8ee">Traces</text>
+<text x="1232" y="755" font-size="13" fill="#aab2c0">SQLite + Redis stream</text>
+<text x="1232" y="773" font-size="13" fill="#aab2c0">Cost, latency, TTFT,</text>
+<text x="1232" y="791" font-size="13" fill="#aab2c0">overhead, cache layer</text>
+<text x="1232" y="809" font-size="13" fill="#aab2c0">Dashboards in /admin</text>
+<rect x="1496" y="704" width="200" height="128" rx="10" fill="#171a21" stroke="#58a6ff" stroke-width="1.5"/>
+<text x="1512" y="737" font-size="15" font-weight="700" fill="#e6e8ee">MCP server</text>
+<text x="1512" y="755" font-size="13" fill="#aab2c0">POST /mcp · 5 tools</text>
+<text x="1512" y="773" font-size="13" fill="#aab2c0">top_teams_by_spend</text>
+<text x="1512" y="791" font-size="13" fill="#aab2c0">provider_reliability</text>
+<text x="1512" y="809" font-size="13" fill="#aab2c0">slowest_routes · …</text>
+<text x="1652.0" y="400" font-size="13" fill="#8b93a7" text-anchor="middle">HTTPS · SSE</text>
+<text x="1124.0" y="400" font-size="13" fill="#8b93a7" text-anchor="middle">hit: no provider call</text>
+<text x="276.0" y="646" font-size="13" fill="#8b93a7" text-anchor="middle">team + API key</text>
+<text x="1108.0" y="646" font-size="13" fill="#8b93a7" text-anchor="middle">spend · counters</text>
+<text x="1384.0" y="646" font-size="13" fill="#8b93a7" text-anchor="middle">redacted trace</text>
+<text x="64" y="913" font-size="13" font-weight="400" fill="#8b93a7">Red: hot-path stage · dashed: external provider · blue: state and control plane</text>
+<text x="64" y="937" font-size="13" font-weight="400" fill="#8b93a7">Overhead excluding provider time: p50 0.84 ms · p95 4.0 ms · p99 11.6 ms on 8 vCPU (uvloop), 500/500 streams at 118 req/s. No GPU anywhere; C3V adds 0.3–1.3 ms per cache candidate.</text>
+</svg>

@@ -7,23 +7,15 @@ An OpenAI-compatible LLM gateway with routing, fallbacks, circuit breakers, budg
 cache, guardrails, a prompt registry, evals, async tracing and a dashboard. A real refund agent
 runs on top of it to prove it works.
 
-```
-                     ┌──────────────────────────── DATA PLANE (hot path) ─────────────────────────────┐
- 40 product teams ──▶│ auth (in-mem) → prompt render → PII redact → topic gate → admission (RPM+₹)   │──▶ Vertex AI (Gemini)
- refund agent    ──▶ │ → semantic cache (L1 exact → slot guard → static L2 → lazy MRL verify)        │──▶ Vertex MaaS (gpt-oss-120b, Gemma 4)
- (OpenAI SDK)        │ → route chain (policy + Peak-EWMA) → retry/failover/breaker → SSE relay        │──▶ Google AI Studio (auto-disabled if billing fails)
-                     └───────────────┬───────────────────────────────────────────────────────────────┘
-                 ── END OF HOT PATH ─┼── (last SSE byte written) ───────────────────────────────────────
-                                     ▼ non-blocking put (bounded 10k queue, drop+count on overflow)
-                        trace emitter ─▶ [Redis Stream traces:ingest ─▶ trace-worker] ─▶ trace store ─▶ dashboard / MCP
-                        budget settle · cache write · shadow traffic · eval runner (background jobs)
- CONTROL PLANE: teams, keys, budgets, routing policies, prompt registry + zero-deploy promotion, evals, admin UI
-```
+![Gateway architecture](docs/architecture-gateway.svg)
+
+Diagrams, data model, CPU latency and trade-offs: **[ARCHITECTURE.md](ARCHITECTURE.md)**. The trained cache
+verifier (C3V) and the research audit: **[research/README.md](research/README.md)**.
 
 ## Contents
-- [Quick start](#quick-start) · [Required contract & test hooks](#required-contract--test-hooks) · [Results](#results-measured)
+- [Quick start](#quick-start) · [Test logins](#test-logins) · [Feature status](#feature-status) · [Required contract & test hooks](#required-contract--test-hooks) · [Results](#results-measured)
 - [Design](#design-by-requirement) · [Novel efficiency work](#novel-efficiency-work) · [Walkthrough answers](#walkthrough-answers)
-- [Deployment](#deployment-render) · [Limitations & next steps](#honest-limitations--next-steps)
+- [Deployment](#deployment-render) · [Limitations & next steps](#honest-limitations--next-steps) · [AI usage log](#ai-usage-log)
 
 ## Quick start
 
@@ -32,12 +24,12 @@ python -m venv .venv && . .venv/bin/activate          # Windows: .venv\Scripts\a
 pip install -r requirements-dev.txt
 cp .env.example .env                                   # set VERTEX_SA_JSON or GOOGLE_APPLICATION_CREDENTIALS
 uvicorn tomato.app:app --port 8080                     # gateway + control plane + admin UI
-open http://localhost:8080/admin                       # admin token: ADMIN_TOKEN (default tomato-admin)
+open http://localhost:8080/admin                       # open by default (ADMIN_AUTH=false)
 
 python -m agent.refund_agent --demo                    # reference agent, through the gateway only
 python -m agent.refund_agent "TMT-1002 was late, refund" --chaos vertex
-pytest -q tests/test_core.py                           # 26 offline unit tests
-python tests/e2e_live.py http://localhost:8080         # 20 live contract checks against real providers
+pytest -q tests/test_core.py                           # 30 offline unit tests
+python tests/e2e_live.py http://localhost:8080         # 29 live contract checks against real providers
 uvicorn tomato.mock_upstream:app --port 9900 --workers 4 &   # then:
 ENABLE_MOCK_PROVIDER=true ... python loadtest/load.py  # G2 load test (50 concurrent SSE streams)
 ```
@@ -46,6 +38,39 @@ The default topology is one process (`SERVICE_ROLE=all`). The same image can run
 `SERVICE_ROLE=gateway`, `SERVICE_ROLE=control`, and `python -m tomato.trace_worker` with
 `TRACE_QUEUE=redis`. With `LIMITER_BACKEND=redis`, limits and budgets move into one atomic Lua script,
 so any number of gateway replicas share them.
+
+## Test logins
+
+No password is needed anywhere: the demo runs with `ADMIN_AUTH=false`.
+
+| What | How |
+|---|---|
+| Admin console | https://tomato-ai-platform-n9dx.onrender.com/admin: open, no token |
+| Your own team key | `curl -X POST https://tomato-ai-platform-n9dx.onrender.com/api/eval/team -H "Content-Type: application/json" -d '{"rpm":60,"budget_inr":100,"blocked_topics":["politics"]}'` → `{"api_key":"tmt_…"}` |
+| Seeded demo teams | `support` (cheapest policy; `refund-agent` route on best_quality; blocks crypto investment advice and politics), `growth`, `search`, visible in the admin console. Keys are shown once, so mint your own as above or with "+key" on a team in the console. |
+| Refund agent | Admin console → Agent tab (orders TMT-1001 … TMT-1005), or `POST /api/agent/run` |
+| Locked mode | Set `ADMIN_AUTH=true` and `ADMIN_TOKEN=<secret>` to require a bearer token on the admin console, admin API and MCP |
+
+## Feature status
+
+| ID | Requirement | Status |
+|---|---|---|
+| M1 | Gateway: SSE + tools across ≥ 2 providers, per-team keys | ✅ live |
+| M2 | Policies, fallback on 429/5xx/timeout, retries, breaker, chaos header | ✅ live |
+| M3 | Token and INR budgets, per-key RPM, clear 429s | ✅ live |
+| M4 | Semantic cache, threshold + TTL, per-team isolation, hit rate | ✅ live, with the C3V verifier |
+| M5 | PII redaction, blocked topics, JSON schema + one repair | ✅ live, incl. Hindi and obfuscated input |
+| M6 | Versioned prompts, datasets, v1 vs v2 × 2 models, zero-deploy promotion | ✅ live |
+| M7 | Trace per request; dashboard p50/p95, error rate, spend by team | ✅ live |
+| M8 | Refund agent with tools on a mock DB, through the gateway | ✅ live |
+| G1 | Admin UI | ✅ live |
+| G2 | 50 concurrent streams, overhead p95 < 50 ms | ✅ 4.0 ms (Linux) |
+| G3 | Shadow traffic + comparison report | ✅ live |
+| Bonus | MCP server · A/B routing · Hindi PII | ✅ all three |
+| Arch | Multiple services | 🟡 split roles and trace worker built; the demo runs one container + Redis |
+| Providers | ≥ 2 real providers | 🟡 Vertex Gemini + Vertex MaaS (Google, OpenAI, xAI models); native xAI and AI Studio adapters wait on credits |
+
+Verified on the live URL: 29/29 contract checks; 30/30 unit tests in CI on every push.
 
 ## Required contract & test hooks
 
@@ -279,3 +304,15 @@ generated `ADMIN_TOKEN`. `ADMIN_AUTH=false` (demo default) leaves the admin cons
 - Single-replica defaults (in-memory limiter and cache, SQLite trace store). The Redis limiter, Redis Streams trace
   worker and Postgres-compatible schema are in place for scale-out. Prices in `catalog.py` are list-price estimates;
   verify them before real billing.
+
+## AI usage log
+
+| Where | AI used | How |
+|---|---|---|
+| Building the platform | Claude Code (Claude Opus) as pair programmer | Code and tests written with Claude, reviewed and run locally and live. Every number in this README comes from a test or benchmark that was run. |
+| Research audit | 4 parallel Claude research agents (read-only) | Audited compatibility, resilience, cache/PII and model design; 19 findings verified against the code, then fixed with tests ([research/README.md](research/README.md)) |
+| C3V training data | Gemini 3.5 Flash (seed queries, paraphrases, hard negatives, 2 judge passes), Gemini 3.1 Flash-Lite (answers) | 10,195 labelled pairs; only pairs where both judges agree are kept. The model itself is trained from scratch, CPU only. |
+| Runtime | Vertex Gemini 3.x, gpt-oss-120b, Gemma 4, Grok 4.20 (via Vertex MaaS); gemini-embedding-001 | The LLMs that teams' traffic is routed to; the embedding verifies cache hits and non-Latin blocked topics |
+| Diagrams | Claude (Design canvas) | Generated from one layout spec, `docs/diagrams/gen_diagrams.py` |
+
+No secrets are in the repo or its history: `.env`, the service-account JSON and `data/` are gitignored, and every commit is scanned for key patterns first.

@@ -107,7 +107,10 @@
 <!-- ============================================================ ARCHITECTURE -->
 <section id="architecture">
   <h2>Architecture</h2>
-  <p class="sub">Four planes, as the brief asks. Only the red-bordered stages are on the hot path. Everything dashed runs asynchronously and cannot add latency to a request.</p>
+  <p class="sub">Four planes, as the brief asks. Only the red-bordered stages are on the hot path. Everything after the response is written runs asynchronously and cannot add latency to a request. Data model and trade-offs: <a href="https://github.com/gowtham-source/tomato-ai-platform/blob/main/ARCHITECTURE.md" target="_blank" rel="noopener">ARCHITECTURE.md</a>.</p>
+  <figure class="card" style="margin:0 0 14px;padding:10px;overflow-x:auto">
+    <a href="/assets/architecture-gateway.svg" target="_blank" rel="noopener"><img src="/assets/architecture-gateway.svg" alt="Gateway architecture: clients, the hot-path stages from auth to provider adapters, the return path through output guardrails and settle, and the control plane with Redis, traces, prompts, MCP server and refund agent" style="display:block;width:100%;min-width:900px;height:auto;border-radius:8px"></a>
+  </figure>
   <div class="card">
     <h3>Data plane: request lifecycle of <code>POST /v1/chat/completions</code></h3>
     <div class="pipe">
@@ -231,6 +234,18 @@
       <p>The paired-bootstrap 95% CI on v2 − v1 contains 0 for both models, so v2's longer prompt buys no accuracy and costs 2.7× more. The runner recommends <b>v1 · flash-lite</b>.</p>
     </div>
     <div class="card">
+      <h3>Latency on CPU (no GPU anywhere)</h3>
+      <table>
+        <tr><th>Step</th><th>Time</th></tr>
+        <tr><td>Static embedding (potion-base-8M), per query</td><td class="n">0.07 ms</td></tr>
+        <tr><td>PII redaction · slot signature</td><td class="n">≈ 0.07 ms each</td></tr>
+        <tr><td>C3V decision, per cache candidate</td><td class="n">0.25–0.43 ms Linux · ≈ 1 ms Windows</td></tr>
+        <tr><td>Gateway overhead p95, 50 streams, 8 vCPU</td><td class="n"><b>4.0 ms</b></td></tr>
+        <tr><td>Gateway overhead live on Render (0.1 CPU)</td><td class="n">4–11 ms</td></tr>
+      </table>
+      <p>What users wait for is the model. The low reasoning-effort default took gemini-3.8-flash from 3.5–7.8 s to about 1.9 s per call. A free-tier cold start after idle takes ~60 s, which is a hosting limit, not the gateway.</p>
+    </div>
+    <div class="card">
       <h3>C3V cache verifier: wrong answers on hard near-duplicates</h3>
       <table>
         <tr><th>Rule (673 held-out candidates)</th><th>Wrong answers</th><th>Wrong-rate</th><th>Hits kept</th></tr>
@@ -285,7 +300,10 @@ for chunk in r: print(chunk.choices[0].delta.content or "", end="")</pre></detai
 <!-- ============================================================ NOVEL -->
 <section id="novel">
   <h2>Research and novel efficiency work</h2>
-  <p class="sub">The baseline design put a 33M-parameter transformer embedding on every request. We rebuilt the hot path around static embeddings and a lazy Matryoshka cascade.</p>
+  <p class="sub">The baseline design put a 33M-parameter transformer embedding on every request. We rebuilt the hot path around static embeddings and a lazy Matryoshka cascade, then trained our own cache verifier, C3V.</p>
+  <figure class="card" style="margin:0 0 14px;padding:10px;overflow-x:auto">
+    <a href="/assets/c3v-model.svg" target="_blank" rel="noopener"><img src="/assets/c3v-model.svg" alt="C3V model: a candidate pair becomes vector, scalar and residual-token-alignment features, a 542-d vector, an MLP score, then accept, escalate or reject; trained offline on Gemini-judged pairs and calibrated with Learn-Then-Test" style="display:block;width:100%;min-width:900px;height:auto;border-radius:8px"></a>
+  </figure>
   <div class="grid g3">
     <div class="card"><h3>N1 · Static embeddings on the hot path</h3><p>model2vec <code>potion-base-8M</code>: tokenise → look up → mean-pool in ~0.1 ms on CPU, versus 4–6 ms for bge-small ONNX. It powers both the topic gate and first-stage cache search.</p></div>
     <div class="card"><h3>N2 · Lazy two-tier cascade</h3><p>The accurate Vertex <code>gemini-embedding-001</code> runs <em>only</em> once the static tier finds a candidate (cosine ≥ 0.80), with query and candidate batched in one call. Writes and most misses pay nothing.</p></div>

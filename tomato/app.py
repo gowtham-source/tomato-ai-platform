@@ -91,6 +91,9 @@ if ROLE in ("all", "control"):
     app.include_router(control.api)
     app.include_router(mcp_server.api)
 
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets")
+
     @app.get("/")
     async def root():
         return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
