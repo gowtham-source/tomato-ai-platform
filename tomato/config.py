@@ -65,6 +65,12 @@ class Settings:
     upstream_total_timeout_s = float(os.getenv("UPSTREAM_TOTAL_TIMEOUT_S", "90"))
     # whole-request budget across retries + failover (non-stream); keeps worst case under client timeouts
     request_deadline_s = float(os.getenv("REQUEST_DEADLINE_S", "55"))
+    # C3V cache verifier (tomato/models/c3v.npz): target P(wrong hit | local accept) <= epsilon
+    cache_c3v = os.getenv("CACHE_C3V", "true").lower() in ("1", "true", "yes")
+    cache_epsilon = float(os.getenv("CACHE_EPSILON", "0.01"))
+    # veto on embedding-verified hits: measured on held-out domain pairs, 0.65 cuts wrong hits 11x (422 -> 38)
+    # while keeping benign paraphrases (which score 0.69-0.75)
+    cache_c3v_veto = float(os.getenv("CACHE_C3V_VETO", "0.65"))
     # cache
     cache_threshold = float(os.getenv("CACHE_THRESHOLD", "0.92"))
     cache_ttl_s = int(os.getenv("CACHE_TTL_S", "3600"))

@@ -1,0 +1,208 @@
+{
+ "n": {
+  "train": 101184,
+  "cal": 19077,
+  "test": 19063,
+  "domain_cal": 546,
+  "domain_test": 468
+ },
+ "temperature": 1.4,
+ "eps": [
+  0.005,
+  0.01,
+  0.02,
+  0.05
+ ],
+ "delta": 0.05,
+ "tau_hi": [
+  1.000000001,
+  1.000000001,
+  1.000000001,
+  1.000000001
+ ],
+ "tau_lo": 0.21370019018650055,
+ "auc": {
+  "domain_test": {
+   "c3v": 0.7756,
+   "static_cosine": 0.2974
+  },
+  "paws_test": {
+   "c3v": 0.7878,
+   "static_cosine": 0.4839
+  },
+  "all_test": {
+   "c3v": 0.8116,
+   "static_cosine": 0.6202
+  }
+ },
+ "domain_test": {
+  "eps=0.005": {
+   "c3v": {
+    "tau": 1.0,
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0
+   },
+   "static_cosine_LTT": {
+    "tau": 1.0,
+    "accepted": 1,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0049
+   }
+  },
+  "eps=0.01": {
+   "c3v": {
+    "tau": 1.0,
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0
+   },
+   "static_cosine_LTT": {
+    "tau": 1.0,
+    "accepted": 1,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0049
+   }
+  },
+  "eps=0.02": {
+   "c3v": {
+    "tau": 1.0,
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0
+   },
+   "static_cosine_LTT": {
+    "tau": 1.0,
+    "accepted": 1,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0049
+   }
+  },
+  "eps=0.05": {
+   "c3v": {
+    "tau": 1.0,
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0
+   },
+   "static_cosine_LTT": {
+    "tau": 1.0,
+    "accepted": 1,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0049
+   }
+  },
+  "static_cosine_fixed_0.97": {
+   "tau": 0.97,
+   "accepted": 82,
+   "false_hits": 66,
+   "false_hit_rate": 0.8049,
+   "hit_recall": 0.0788
+  }
+ },
+ "public_test": {},
+ "domain_test_prefiltered_n": 309,
+ "precision_at_recall_domain_test": {
+  "recall=0.3": {
+   "c3v": 0.8243,
+   "static_cosine": 0.285,
+   "mrl_cosine": 0.4326
+  },
+  "recall=0.5": {
+   "c3v": 0.7669,
+   "static_cosine": 0.3259,
+   "mrl_cosine": 0.4513
+  },
+  "recall=0.7": {
+   "c3v": 0.6777,
+   "static_cosine": 0.3724,
+   "mrl_cosine": 0.4598
+  },
+  "recall=0.9": {
+   "c3v": 0.5199,
+   "static_cosine": 0.415,
+   "mrl_cosine": 0.4507
+  }
+ },
+ "cascade_prefiltered": {
+  "n": 309,
+  "production_static0.80_then_mrl0.92": {
+   "accepted": 306,
+   "false_hits": 187,
+   "false_hit_rate": 0.6111,
+   "hit_recall": 1.0
+  },
+  "mrl_LTT": {
+   "eps=0.005": {
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0,
+    "tau": 1.0
+   },
+   "eps=0.01": {
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0,
+    "tau": 1.0
+   },
+   "eps=0.02": {
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0,
+    "tau": 1.0
+   },
+   "eps=0.05": {
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0,
+    "tau": 1.0
+   }
+  },
+  "c3v_cascade": {
+   "eps=0.005": {
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0,
+    "network_calls_avoided": 0.1003
+   },
+   "eps=0.01": {
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0,
+    "network_calls_avoided": 0.1003
+   },
+   "eps=0.02": {
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0,
+    "network_calls_avoided": 0.1003
+   },
+   "eps=0.05": {
+    "accepted": 0,
+    "false_hits": 0,
+    "false_hit_rate": 0.0,
+    "hit_recall": 0.0,
+    "network_calls_avoided": 0.1003
+   }
+  }
+ },
+ "latency_ms_per_pair_cached_words": 0.234,
+ "latency_ms_per_pair": 0.4033,
+ "params": 69633,
+ "size_kb": 278.7
+}

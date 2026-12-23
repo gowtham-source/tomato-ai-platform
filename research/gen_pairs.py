@@ -20,7 +20,9 @@ from tomato.providers import complete  # noqa: E402  (uses the Vertex service ac
 OUT = Path(__file__).parent / "data"
 OUT.mkdir(exist_ok=True)
 MODEL = "google/gemini-3.5-flash"
-SEM = asyncio.Semaphore(8)
+SEM = asyncio.Semaphore(int(next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--conc=")), "8")))
+TAG = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--tag=")), "")
+PER_CAT = int(next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--per-cat=")), "22"))
 
 CATEGORIES = [
     "order status and delivery delays (order IDs like TMT-1234)", "refunds and cancellations with rupee amounts",
@@ -40,7 +42,7 @@ CATEGORIES = [
 
 STAGE1 = """You write realistic user queries sent to an internal AI assistant at "Tomato", an Indian food-delivery company.
 Category: {cat}
-Write {n} diverse queries. Mix short and long, formal and casual, some Hinglish (Latin script) where natural,
+Write {n} diverse queries (variation seed {seed}: avoid the most obvious examples). Mix short and long, formal and casual, some Hinglish (Latin script) where natural,
 include concrete Indian entities, numbers, IDs, amounts, dates or places where it fits. No numbering.
 Return JSON: {{"queries": ["...", ...]}}"""
 
@@ -82,7 +84,7 @@ async def ask(prompt: str, temperature: float = 0.9, model: str = MODEL, as_json
     async with SEM:
         for attempt in range(3):
             try:
-                body = {"messages": [{"role": "user", "content": prompt}], "temperature": temperature, "max_tokens": 2000}
+                body = {"messages": [{"role": "user", "content": prompt}], "temperature": temperature, "max_tokens": 4000}
                 if as_json:
                     body["response_format"] = {"type": "json_object"}
                 r = await complete("vertex", model, body, set())
@@ -95,19 +97,19 @@ async def ask(prompt: str, temperature: float = 0.9, model: str = MODEL, as_json
                 await asyncio.sleep(2 * (attempt + 1))
 
 
-async def main(per_cat: int = 22):
+async def main(per_cat: int = PER_CAT):
     seeds = []
-    res = await asyncio.gather(*(ask(STAGE1.format(cat=c, n=per_cat)) for c in CATEGORIES))
+    res = await asyncio.gather(*(ask(STAGE1.format(cat=c, n=per_cat, seed=TAG or "0")) for c in CATEGORIES))
     for c, r in zip(CATEGORIES, res):
         for q in (r or {}).get("queries", [])[:per_cat]:
             if isinstance(q, str) and len(q) > 8:
                 seeds.append({"cat": c, "q": q.strip()})
     print("seeds:", len(seeds))
-    (OUT / "seeds.json").write_text(json.dumps(seeds, ensure_ascii=False, indent=1), encoding="utf-8")
+    (OUT / f"seeds{TAG}.json").write_text(json.dumps(seeds, ensure_ascii=False, indent=1), encoding="utf-8")
 
     res = await asyncio.gather(*(ask(STAGE2.format(q=s["q"]), 0.7) for s in seeds))
     n = 0
-    with open(OUT / "domain_pairs.jsonl", "w", encoding="utf-8") as f:
+    with open(OUT / f"domain_pairs{TAG}.jsonl", "w", encoding="utf-8") as f:
         for s, r in zip(seeds, res):
             if not r:
                 continue
@@ -126,7 +128,7 @@ async def main(per_cat: int = 22):
 async def label():
     """Stage 3: answer-equivalence labels. Answer A once (flash-lite), judge each (A, answer, B) twice at T=0
     with flash; keep pairs where both judgements agree. Writes domain_labeled.jsonl."""
-    rows = [json.loads(x) for x in open(OUT / "domain_pairs.jsonl", encoding="utf-8")]
+    rows = [json.loads(x) for x in open(OUT / f"domain_pairs{TAG}.jsonl", encoding="utf-8")]
     seeds = sorted({r["a"] for r in rows})
     answers = await asyncio.gather(*(ask(q + "\nAnswer concisely.", 0.0, ANSWER_MODEL, as_json=False) for q in seeds))
     amap = {q: (a or "").strip()[:1200] for q, a in zip(seeds, answers)}
@@ -134,7 +136,7 @@ async def label():
     j1 = await asyncio.gather(*(ask(JUDGE.format(a=r["a"], ans=amap[r["a"]], b=r["b"]), 0.0) for r in rows))
     j2 = await asyncio.gather(*(ask(JUDGE.format(a=r["a"], ans=amap[r["a"]], b=r["b"]), 0.0) for r in rows))
     kept = agree_construct = 0
-    with open(OUT / "domain_labeled.jsonl", "w", encoding="utf-8") as f:
+    with open(OUT / f"domain_labeled{TAG}.jsonl", "w", encoding="utf-8") as f:
         for r, x, y in zip(rows, j1, j2):
             if not x or not y or "reusable" not in x or "reusable" not in y or bool(x["reusable"]) != bool(y["reusable"]):
                 continue

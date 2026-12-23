@@ -28,7 +28,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import embed
+from . import embed, verifier
+from .config import settings
 from .guardrails import message_text
 
 STATIC_FLOOR = 0.80  # tier-1 candidate floor before paying for tier-2 verification
@@ -107,6 +108,7 @@ class Entry:
     expires: float
     model: str
     text: str = ""
+    raw: str = ""  # original query text (C3V lexical features are case-aware)
     created: float = field(default_factory=time.time)
     hits: int = 0
 
@@ -221,8 +223,22 @@ class SemanticCache:
         if best < STATIC_FLOOR:
             self.stats.inc(team, "miss")
             return None, info
+        decision = None
+        if best < 0.999 and settings.cache_c3v:
+            # C3V: learned, conformally calibrated local verifier. Confident cases are decided in ~0.05 ms;
+            # only the ambiguous band pays for the network embedding below.
+            v3 = verifier.load()
+            if v3 is not None:
+                decision, s3 = v3.decide(cand.raw or cand.text, query, cand.static_vec, qv, settings.cache_epsilon,
+                                         wordvec=embed.static_embed)
+                info.update(c3v=round(s3, 4), c3v_decision=decision)
+                self.stats.inc(team, f"c3v_{decision}")
         if best >= 0.999:
             ok, sim, layer = True, best, "l2_static_identical"
+        elif decision == "accept":
+            ok, sim, layer = True, info["c3v"], "l2_c3v"
+        elif decision == "reject":
+            ok, sim, layer = False, info["c3v"], "l2_c3v_reject"
         else:
             # lazy tier 2: query and candidate are embedded in one batched call, only now that a
             # near-hit exists; the candidate's MRL vector is then memoised on the entry
@@ -237,6 +253,10 @@ class SemanticCache:
                 sim = float(qm @ cand.mrl_vec)
                 ok, layer = sim >= threshold, "l2_mrl_verified"
                 info["mrl_sim"] = round(sim, 4)
+                if ok and decision == "escalate":  # C3V veto: embedding cosine alone misses entity/number swaps
+                    v3m = verifier.load()
+                    if v3m is not None and info.get("c3v", 1.0) < settings.cache_c3v_veto:
+                        ok, layer = False, "l2_c3v_veto"
             else:
                 sim = best
                 ok, layer = best >= STATIC_ONLY_THRESHOLD, "l2_static_strict"
@@ -253,7 +273,7 @@ class SemanticCache:
         qn = normalise(query)
         sv = embed.static_embed_one(qn)  # ~0.1 ms; tier-2 vector is computed lazily on first near-hit
         e = Entry(hashlib.sha256(qn.encode()).hexdigest(), slot_signature(query), sv, None, response,
-                  time.time() + ttl_s, model, text=qn)
+                  time.time() + ttl_s, model, text=qn, raw=query)
         ns = self._ns(ns_key)
         ns.entries.append(e)
         ns.exact[e.key_exact] = e

@@ -68,7 +68,7 @@ Errors are OpenAI-shaped: `401 invalid_api_key`, `429 rate_limit_exceeded` (with
 
 ## Results (measured)
 
-**Live contract suite** (`tests/e2e_live.py`, real Vertex providers, run against the public Render deployment): **21/21 pass**. It covers the provider hook, `GET /v1/models`,
+**Live contract suite** (`tests/e2e_live.py`, real Vertex providers, run against the public Render deployment): **29/29 pass**. It covers the provider hook, `GET /v1/models`,
 non-stream and stream, tool calls (stream and non-stream, via the OpenAI SDK), chaos on every provider × stream
 mode, chaos on an explicit model's provider, RPM 429, budget 429, semantic blocked topics, PII absent from traces,
 L1 exact hit, L2 semantic hit (MRL-verified), cross-team isolation, *no wrong answer* (Kerala ≠ Karnataka), and
@@ -79,13 +79,14 @@ with every guardrail, limit and cache lookup active and unique prompts so the ca
 
 | | value |
 |---|---|
-| success | 500 / 500 streams, 0 errors, ~44 req/s |
-| **gateway overhead (server-side, provider time excluded)** | **p50 23.6 ms · p95 48.1 ms · p99 63.5 ms** |
+| | Linux (Ubuntu 24.04, 8 vCPU, uvloop) | Windows laptop |
+|---|---|---|
+| success | 500 / 500 streams, 0 errors, **118 req/s** | 500 / 500, ~44 req/s |
+| **gateway overhead (server-side, provider time excluded)** | **p50 0.84 ms · p95 4.0 ms · p99 11.6 ms** | p50 23.6 · p95 48.1 · p99 63.5 ms |
 
 Overhead per request = client TTFT − upstream TTFT − time spent on failed attempts, recorded in every trace.
-It was measured on a single Windows laptop that was also running the load generator and 4 mock workers, so this
-is a pessimistic number: client-side figures were dominated by the generator itself and are not quoted.
-With uvloop on Linux and the generator on a separate box, expect it to drop substantially. Reproduce with `loadtest/load.py`.
+The Linux run is the reference number. The laptop run shared the machine with the generator and mock workers and
+had no uvloop, so it was pessimistic. Reproduce with `loadtest/load.py`. Research, audit fixes and the C3V model: [research/README.md](research/README.md).
 
 **Eval run (M6)**: `refund-intent` prompt v1 vs v2 × `gemini-3.1-flash-lite` vs `gpt-oss-120b`, 16 labelled items, exact match:
 
@@ -186,6 +187,13 @@ projected ₹ savings.
 errors (`/api/experiments`). **Hindi PII**: Devanagari digit normalisation plus Unicode-aware word boundaries.
 
 ## Novel efficiency work
+
+**C3V, a trained cache verifier (new).** A 70k-parameter MLP (279 KB, ~0.3 ms on CPU) over the static
+embeddings the hot path already computes, plus *residual token alignment*. It was trained on 10k Gemini-judged
+answer-equivalence pairs and 136k public pairs, and calibrated with Learn-Then-Test. On hard near-duplicates
+the previous rule (gemini-embedding ≥ 0.92) served a wrong answer 63% of the time; the shipped C3V veto serves
+**11× fewer** wrong answers, and benign paraphrases still hit. Full method, results and the honest negative
+result (no certified local accept at ε ≤ 10%): [research/README.md](research/README.md).
 
 1. **Static embeddings on the hot path (N1).** The research baseline puts a 33M-parameter ONNX transformer (bge-small,
    ~4–6 ms on CPU) on every request. It predicted that this saturates the CPU first at 10× traffic. We use

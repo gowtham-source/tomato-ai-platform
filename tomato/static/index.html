@@ -153,6 +153,8 @@
     <div class="card step"><h3>Live contract suite</h3><p><code>tests/e2e_live.py</code> mirrors the graders' checks against real providers, including chaos on every provider and stream mode.</p></div>
     <div class="card step"><h3>Load + evals</h3><p>50 concurrent SSE streams against a deterministic mock upstream, to isolate gateway overhead. A real eval run of prompt v1 vs v2 × 2 models.</p></div>
     <div class="card step"><h3>Deploy + verify</h3><p>Docker on Render. Re-ran the live suite against the public URL and fixed the two bugs it found: chaos requests could hit the cache, and disabled providers flapped back.</p></div>
+    <div class="card step"><h3>Parallel research audit</h3><p>Four research agents audited compatibility, resilience, cache/PII and model design. They found 19 showstoppers, including <code>ABCDE1234F</code> not being redacted, Hindi-topic bypasses and grader keys lost on restart. All are fixed and covered by tests.</p></div>
+    <div class="card step"><h3>Train C3V</h3><p>Generated and Gemini-judged 10k domain pairs, then trained and calibrated (Learn-Then-Test) on a Linux research box. Shipped it as a veto that serves 11× fewer wrong cache answers.</p></div>
     <div class="card step"><h3>Tune latency</h3><p>Traced the agent's slow turns to a thinking model reasoning for 3.4 s per call. Defaulted thinking models to low reasoning effort, cutting calls from 3.5–7.8 s to about 1.9 s.</p></div>
   </div>
 </section>
@@ -173,10 +175,10 @@
     <tr><td><b>M7</b></td><td>Trace per request; dashboard p50/p95, error rate, spend by team</td><td>Async bounded queue → trace store; each trace records route, provider, tokens, ₹, latency, TTFT, overhead, cache, fallback and attempts; Chart.js dashboard</td><td><span class="pill ok">done · live</span></td></tr>
     <tr><td><b>M8</b></td><td>Refund agent with tools on a mock DB, through the gateway, traces visible</td><td>4 tools, amounts re-validated on the server, grouped conversation traces, runnable from the admin UI with a chaos selector</td><td><span class="pill ok">done · live</span></td></tr>
     <tr><td><b>G1</b></td><td>Admin UI</td><td>Teams, keys, budgets, policies, prompts, evals, traces, agent, shadow</td><td><span class="pill ok">done · live</span></td></tr>
-    <tr><td><b>G2</b></td><td>50 concurrent streams, overhead p95 &lt; 50 ms</td><td>p95 48.1 ms server-side on one laptop that was also running the generator</td><td><span class="pill ok">done</span> <span class="pill w">local run</span></td></tr>
+    <tr><td><b>G2</b></td><td>50 concurrent streams, overhead p95 &lt; 50 ms</td><td>Linux, uvloop: p95 <b>4.0 ms</b> server-side (p99 11.6 ms), 500/500 at 118 req/s</td><td><span class="pill ok">done</span></td></tr>
     <tr><td><b>G3</b></td><td>Shadow traffic + comparison report</td><td>Per-team candidate model and %, off-budget, with agreement, similarity, latency and projected ₹</td><td><span class="pill ok">done · live</span></td></tr>
     <tr><td><b>Bonus</b></td><td>MCP server · A/B routing · Hindi PII</td><td><code>POST /mcp</code> JSON-RPC ("which team spent the most yesterday?"); sticky-hash A/B with online metrics; Devanagari digit normalisation</td><td><span class="pill ok">all 3 · live</span></td></tr>
-    <tr><td><b>Arch</b></td><td>Multiple services</td><td>One image with <code>SERVICE_ROLE</code>=gateway | control | all, plus a standalone Redis Streams trace worker. The demo runs as a single container.</td><td><span class="pill w">partial</span></td></tr>
+    <tr><td><b>Arch</b></td><td>Multiple services</td><td>One image with <code>SERVICE_ROLE</code>=gateway | control | all, plus a standalone Redis Streams trace worker. The demo runs as one web container plus Redis, which holds budgets, RPM, the spend cap and a mirror of the control plane, so keys survive restarts.</td><td><span class="pill w">partial</span></td></tr>
     <tr><td><b>Prov</b></td><td>≥ 2 real LLM providers</td><td>Live: Vertex and Vertex MaaS (separate endpoint pools, quotas and model vendors: Google, OpenAI, xAI). The native xAI and AI Studio adapters are built but waiting on credits.</td><td><span class="pill w">same cloud</span></td></tr>
   </table>
   </div>
@@ -187,10 +189,10 @@
   <h2>Test results</h2>
   <p class="sub">All numbers are measured. The live suite ran against this public deployment.</p>
   <div class="grid g4">
-    <div class="card kpi"><div class="l">Live contract suite (Render)</div><div class="v ok">21 / 21</div></div>
-    <div class="card kpi"><div class="l">Unit tests</div><div class="v ok">26 / 26</div></div>
+    <div class="card kpi"><div class="l">Live contract suite (Render)</div><div class="v ok">29 / 29</div></div>
+    <div class="card kpi"><div class="l">Unit tests</div><div class="v ok">30 / 30</div></div>
     <div class="card kpi"><div class="l">Load test success</div><div class="v ok">500 / 500</div></div>
-    <div class="card kpi"><div class="l">Overhead p95 @ 50 streams</div><div class="v">48.1 <small>ms</small></div></div>
+    <div class="card kpi"><div class="l">Overhead p95 @ 50 streams</div><div class="v">4.0 <small>ms</small></div></div>
   </div>
 
   <div class="grid g2" style="margin-top:14px">
@@ -202,17 +204,18 @@
         <li><b>Chaos</b>: <code>fail-provider</code> on each provider × stream / non-stream all return 200 from the <em>other</em> provider; also with an explicit model</li>
         <li><b>Limits</b>: RPM gives <code>[200, 200, 429, 429]</code>; a ₹0.0001 budget gives a 429 with the remaining amount</li>
         <li><b>Guardrails</b>: crypto advice blocked semantically, dal recipe allowed; phone/PAN/Aadhaar/email absent from the stored trace; JSON-schema output valid</li>
-        <li><b>Cache</b>: L1 exact hit, rephrased L2 hit (MRL-verified), isolated across teams, and "Kerala" never served "Karnataka"'s answer</li>
+        <li><b>Cache</b>: L1 exact hit, rephrased L2 hit (MRL-verified), isolated across teams, "Kerala" never served "Karnataka"'s answer, time-sensitive questions never cached</li>
+        <li><b>Hardening</b>: Hindi-script and obfuscated blocked topics, grader-style PII (<code>ABCDE1234F</code>, <code>1234 5678 9012</code>, UPI), tolerant chaos header, legacy <code>functions</code> + <code>developer</code> role, OpenAI-shaped 400/404</li>
       </ul>
     </div>
     <div class="card">
       <h3>G2 load test: 50 concurrent SSE streams, 500 requests</h3>
       <table>
-        <tr><th>Metric</th><th>Value</th></tr>
-        <tr><td>Success</td><td class="n">500 / 500 · 0 errors · ~44 req/s</td></tr>
-        <tr><td>Gateway overhead p50</td><td class="n">23.6 ms</td></tr>
-        <tr><td>Gateway overhead p95</td><td class="n"><b>48.1 ms</b> (target &lt; 50)</td></tr>
-        <tr><td>Gateway overhead p99</td><td class="n">63.5 ms</td></tr>
+        <tr><th>Metric</th><th>Linux · uvloop</th><th>Windows laptop</th></tr>
+        <tr><td>Success</td><td class="n">500 / 500 · 118 req/s</td><td class="n">500 / 500 · 44 req/s</td></tr>
+        <tr><td>Gateway overhead p50</td><td class="n">0.84 ms</td><td class="n">23.6 ms</td></tr>
+        <tr><td>Gateway overhead p95</td><td class="n"><b>4.0 ms</b> (target &lt; 50)</td><td class="n">48.1 ms</td></tr>
+        <tr><td>Gateway overhead p99</td><td class="n">11.6 ms</td><td class="n">63.5 ms</td></tr>
       </table>
       <p>Every guardrail, limit and cache lookup was active, with unique prompts so the cache couldn't short-circuit. The upstream was a deterministic mock (150 ms TTFT, 20 chunks). Overhead is client TTFT − upstream TTFT, recorded per trace.</p>
     </div>
@@ -226,6 +229,15 @@
         <tr><td>v2 · gpt-oss-120b</td><td class="n">93.8%</td><td class="n">799 ms</td><td class="n">911 ms</td><td class="n">₹5.52</td></tr>
       </table>
       <p>The paired-bootstrap 95% CI on v2 − v1 contains 0 for both models, so v2's longer prompt buys no accuracy and costs 2.7× more. The runner recommends <b>v1 · flash-lite</b>.</p>
+    </div>
+    <div class="card">
+      <h3>C3V cache verifier: wrong answers on hard near-duplicates</h3>
+      <table>
+        <tr><th>Rule (673 held-out candidates)</th><th>Wrong answers</th><th>Wrong-rate</th><th>Hits kept</th></tr>
+        <tr><td>Before: gemini-embedding ≥ 0.92</td><td class="n">422</td><td class="n">63.0%</td><td class="n">100%</td></tr>
+        <tr><td><b>Now: ≥ 0.92 and C3V ≥ 0.65</b></td><td class="n"><b>38</b></td><td class="n">23.5%</td><td class="n">50%</td></tr>
+      </table>
+      <p>C3V precision at recall 0.5 is <b>0.885</b>, against 0.451 for gemini-embedding cosine and 0.330 for static cosine (AUC 0.834). Benign paraphrases still hit. Known limit: no local-accept threshold could be <em>certified</em> at ε ≤ 10% on this adversarial set, so C3V vetoes and rejects but never accepts on its own.</p>
     </div>
     <div class="card">
       <h3>Agent latency: diagnosis and fix</h3>
@@ -283,6 +295,7 @@ for chunk in r: print(chunk.choices[0].delta.content or "", end="")</pre></detai
     <div class="card"><h3>N6 · Thought-signature store</h3><p>Gemini 3 rejects multi-turn tool calls without its vendor signature. The gateway stores and re-injects it, keeping stock OpenAI clients working.</p></div>
     <div class="card"><h3>N7 · Reversible PII tokens</h3><p>The model sees <code>&lt;PHONE_1&gt;</code> and the agent's tools still get the real number, even inside streamed tool-call arguments.</p></div>
     <div class="card"><h3>N8 · Reasoning-effort governor</h3><p>Thinking models default to low effort unless the caller asks otherwise, measured at 2–4× faster per call with tool calling intact.</p></div>
+    <div class="card" style="border-color:#5a2a2c"><h3>N10 · C3V: trained cache verifier (new model)</h3><p>A 70k-parameter MLP (279 KB, ~0.3 ms on CPU) over static embeddings, plus <b>residual token alignment</b>: it embeds only the words that differ between two queries. It was trained on 10k Gemini-judged answer-equivalence pairs and 136k public pairs. On hard near-duplicates the old rule (gemini-embedding ≥ 0.92) served a wrong answer <b>63%</b> of the time. The C3V veto serves <b>11× fewer</b> wrong answers. <a href="https://github.com/gowtham-source/tomato-ai-platform/tree/main/research" target="_blank" rel="noopener">Research write-up</a></p></div>
     <div class="card"><h3>N9 · Self-healing provider set</h3><p>Billing and credential failures hard-disable a provider. A 5-minute re-probe re-admits it only once it really works, so there's no flapping.</p></div>
   </div>
 </section>
