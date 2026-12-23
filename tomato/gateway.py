@@ -367,12 +367,14 @@ async def _dispatch_once(ctx: Ctx, chain, body, chaos):
     """Non-streaming dispatch with retry + failover. Returns (model, dep, data) or an error JSONResponse."""
     last_err = None
     rejected, first_client_err = set(), None
-    for model_obj, dep in chain:
+    for idx, (model_obj, dep) in enumerate(chain):
         if model_obj.name in rejected:
             continue
         if (time.perf_counter() - ctx.t0) > settings.request_deadline_s - 3:
             ctx.attempts.append({"skipped": "deadline"})
             break
+        # another deployment still to try? then cap this attempt so a hung upstream leaves time to fail over
+        has_fallback = any(m.name not in rejected for m, _ in chain[idx + 1:])
         br = router.breakers[dep.provider]
         rb = router.retry_budgets[dep.provider]
         tries = 0
@@ -386,8 +388,10 @@ async def _dispatch_once(ctx: Ctx, chain, body, chaos):
             t = time.perf_counter()
             try:
                 remaining = settings.request_deadline_s - (time.perf_counter() - ctx.t0)
-                data = await complete(dep.provider, dep.upstream_model, body, chaos,
-                                      timeout=max(3.0, min(settings.upstream_total_timeout_s, remaining)))
+                cap = min(settings.upstream_total_timeout_s, remaining)
+                if has_fallback:
+                    cap = min(cap, settings.attempt_timeout_s)
+                data = await complete(dep.provider, dep.upstream_model, body, chaos, timeout=max(3.0, cap))
                 dt = (time.perf_counter() - t) * 1000
                 ctx.upstream_ms += dt
                 hl.observe(dt)

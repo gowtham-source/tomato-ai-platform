@@ -65,6 +65,8 @@ class Settings:
     upstream_total_timeout_s = float(os.getenv("UPSTREAM_TOTAL_TIMEOUT_S", "90"))
     # whole-request budget across retries + failover (non-stream); keeps worst case under client timeouts
     request_deadline_s = float(os.getenv("REQUEST_DEADLINE_S", "55"))
+    # one non-stream attempt may not eat the whole deadline while another model could still answer
+    attempt_timeout_s = float(os.getenv("ATTEMPT_TIMEOUT_S", "25"))
     # C3V cache verifier (tomato/models/c3v.npz): target P(wrong hit | local accept) <= epsilon
     cache_c3v = os.getenv("CACHE_C3V", "true").lower() in ("1", "true", "yes")
     cache_epsilon = float(os.getenv("CACHE_EPSILON", "0.01"))

@@ -237,3 +237,25 @@ def test_redis_lua_limiter_matches_semantics():
         u = await lim.usage("t")
         assert u["spent_micro_inr"] == 400 and u["reserved_micro_inr"] == 2000
     asyncio.run(run())
+
+
+def test_hung_upstream_leaves_time_to_fail_over(monkeypatch):
+    """A non-stream attempt with a fallback left is capped below the request deadline."""
+    from tomato import gateway, providers
+    seen = []
+
+    async def fake_complete(provider, upstream_model, body, chaos, timeout=None):
+        seen.append((upstream_model, timeout))
+        if upstream_model == "slow":
+            raise providers.UpstreamError(0, "transport: ReadTimeout", provider)
+        return {"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+    monkeypatch.setattr(gateway, "complete", fake_complete)
+    from tomato.catalog import Deployment, MODELS
+    m1, m2 = MODELS["gemma-4-26b"], MODELS["gemini-3.1-flash-lite"]
+    d1, d2 = Deployment("vertex-maas", "slow"), Deployment("vertex", "fast")
+    out = asyncio.run(gateway._dispatch_once(gateway.Ctx(), [(m1, d1), (m2, d2)], {"messages": []}, set()))
+    assert seen[0][0] == "slow" and seen[0][1] <= gateway.settings.attempt_timeout_s
+    assert seen[-1][0] == "fast" and seen[-1][1] > gateway.settings.attempt_timeout_s  # last model gets the rest
+    assert not hasattr(out, "status_code")

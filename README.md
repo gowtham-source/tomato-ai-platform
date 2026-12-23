@@ -28,7 +28,7 @@ open http://localhost:8080/admin                       # open by default (ADMIN_
 
 python -m agent.refund_agent --demo                    # reference agent, through the gateway only
 python -m agent.refund_agent "TMT-1002 was late, refund" --chaos vertex
-pytest -q tests/test_core.py                           # 30 offline unit tests
+pytest -q tests/test_core.py                           # 31 offline unit tests
 python tests/e2e_live.py http://localhost:8080         # 29 live contract checks against real providers
 uvicorn tomato.mock_upstream:app --port 9900 --workers 4 &   # then:
 ENABLE_MOCK_PROVIDER=true ... python loadtest/load.py  # G2 load test (50 concurrent SSE streams)
@@ -70,7 +70,7 @@ No password is needed anywhere: the demo runs with `ADMIN_AUTH=false`.
 | Arch | Multiple services | 🟡 split roles and trace worker built; the demo runs one container + Redis |
 | Providers | ≥ 2 real providers | 🟡 Vertex Gemini + Vertex MaaS (Google, OpenAI, xAI models); native xAI and AI Studio adapters wait on credits |
 
-Verified on the live URL: 29/29 contract checks; 30/30 unit tests in CI on every push.
+Verified on the live URL: 29/29 contract checks; 31/31 unit tests in CI on every push.
 
 ## Required contract & test hooks
 
