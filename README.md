@@ -68,7 +68,7 @@ Errors are OpenAI-shaped: `401 invalid_api_key`, `429 rate_limit_exceeded` (with
 
 ## Results (measured)
 
-**Live contract suite** (`tests/e2e_live.py`, real Vertex providers, run against the public Render deployment): **20/20 pass**. It covers the provider hook,
+**Live contract suite** (`tests/e2e_live.py`, real Vertex providers, run against the public Render deployment): **21/21 pass**. It covers the provider hook, `GET /v1/models`,
 non-stream and stream, tool calls (stream and non-stream, via the OpenAI SDK), chaos on every provider × stream
 mode, chaos on an explicit model's provider, RPM 429, budget 429, semantic blocked topics, PII absent from traces,
 L1 exact hit, L2 semantic hit (MRL-verified), cross-team isolation, *no wrong answer* (Kerala ≠ Karnataka), and

@@ -187,7 +187,7 @@
   <h2>Test results</h2>
   <p class="sub">All numbers are measured. The live suite ran against this public deployment.</p>
   <div class="grid g4">
-    <div class="card kpi"><div class="l">Live contract suite (Render)</div><div class="v ok">20 / 20</div></div>
+    <div class="card kpi"><div class="l">Live contract suite (Render)</div><div class="v ok">21 / 21</div></div>
     <div class="card kpi"><div class="l">Unit tests</div><div class="v ok">26 / 26</div></div>
     <div class="card kpi"><div class="l">Load test success</div><div class="v ok">500 / 500</div></div>
     <div class="card kpi"><div class="l">Overhead p95 @ 50 streams</div><div class="v">48.1 <small>ms</small></div></div>
@@ -198,7 +198,7 @@
       <h3>Live contract suite: what each check proves</h3>
       <ul class="tight">
         <li><b>Hooks</b>: <code>/api/eval/providers</code> and <code>/api/eval/team</code> with rpm, budget and blocked topics</li>
-        <li><b>SDK compat</b>: non-stream, stream with usage, tool calls in both modes</li>
+        <li><b>SDK compat</b>: <code>models.list()</code>, non-stream, stream with usage, tool calls in both modes</li>
         <li><b>Chaos</b>: <code>fail-provider</code> on each provider × stream / non-stream all return 200 from the <em>other</em> provider; also with an explicit model</li>
         <li><b>Limits</b>: RPM gives <code>[200, 200, 429, 429]</code>; a ₹0.0001 budget gives a 429 with the remaining amount</li>
         <li><b>Guardrails</b>: crypto advice blocked semantically, dal recipe allowed; phone/PAN/Aadhaar/email absent from the stored trace; JSON-schema output valid</li>
