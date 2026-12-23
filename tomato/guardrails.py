@@ -11,6 +11,7 @@ are normalised first, so Hindi text is covered too.
 """
 import json
 import re
+import unicodedata
 
 import jsonschema
 
@@ -31,24 +32,63 @@ def verhoeff_ok(num: str) -> bool:
     return c == 0
 
 
-_DEV = str.maketrans("०१२३४५६७८९", "0123456789")
+_ZW = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
+
+
+def norm_digits(text: str) -> str:
+    """Any Unicode decimal digit (Devanagari, Bengali, Tamil, fullwidth...) -> ASCII. Length-preserving."""
+    if text.isascii():
+        return text
+    return "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() and not ch.isascii() else ch for ch in text)
+
 
 EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-# Aadhaar: 12 digits, first 2-9, optionally grouped 4-4-4 with a consistent space/hyphen separator
-AADHAAR = re.compile(r"(?<![\d])([2-9]\d{3})([ \-]?)(\d{4})\2(\d{4})(?![\d])")
-# PAN: 5 letters (4th = holder type), 4 digits, 1 letter
-PAN = re.compile(r"(?<![A-Za-z0-9])[A-Z]{3}[PCHFATBLJG][A-Z]\d{4}[A-Z](?![A-Za-z0-9])", re.IGNORECASE)
-# Indian mobile: optional +91 / 91 / 0 prefix, 10 digits starting 6-9, optional space/hyphen grouping
-PHONE = re.compile(r"(?<![\d+])(?:(?:\+|00)?91[\s\-]?|0)?([6-9]\d{4})[\s\-]?(\d{5})(?![\d])")
+# "ravi at gmail dot com", "ravi[at]gmail[dot]com"
+EMAIL_OBF = re.compile(r"\b[A-Za-z0-9._%+\-]+\s*(?:\[at\]|\(at\)|\{at\}|\sat\s)\s*[A-Za-z0-9\-]+"
+                       r"(?:\s*(?:\[dot\]|\(dot\)|\{dot\}|\sdot\s|\.)\s*[A-Za-z]{2,})+\b", re.IGNORECASE)
+# UPI VPA: handle@psp (no TLD, so EMAIL misses it)
+UPI = re.compile(r"(?<![\w.\-])[A-Za-z0-9.\-_]{2,}@(?:ok[a-z]+|ybl|ibl|axl|upi|paytm|apl|yapl|pt[a-z]+|icici|sbi|"
+                 r"hdfcbank|axisbank|kotak|freecharge|airtel|jio|ikwik|abfspay|naviaxis|superyes|slc|fbl|kbl|"
+                 r"idfcbank|indus|federal|rbl|barodampay|aubank|unionbank|cnrb|pnb)(?![\w.])", re.IGNORECASE)
+# 13-19 digit runs (optionally grouped): cards (Luhn) or 16-digit Aadhaar VIDs (Verhoeff / keyword)
+LONGNUM = re.compile(r"(?<![\d])\d(?:[ \-]?\d){12,18}(?![\d])")
+# Aadhaar grouped 4-4-4 with any space/hyphen/dot separators: always redacted (format is unambiguous)
+AADHAAR_GROUPED = re.compile(r"(?<![\d])(\d{4})[ \-.]{1,2}(\d{4})[ \-.]{1,2}(\d{4})(?![\d])")
+# bare 12 digits: Aadhaar if Verhoeff-valid (first digit 2-9) or an Aadhaar keyword is nearby
+AADHAAR_BARE = re.compile(r"(?<![\d])\d{12}(?![\d])")
+AADHAAR_KW = re.compile(r"(aadh?aa?r|adhar|\buid\b|\bvid\b|आधार)", re.IGNORECASE)
+# PAN: 5 letters, 4 digits, 1 letter; any case, optional space/hyphen. (4th-char holder type is not required:
+# test values like ABCDE1234F must still be caught.)
+PAN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{5}[ \-]?\d{4}[ \-]?[A-Za-z](?![A-Za-z0-9])")
+# Indian mobile: optional (+91)/91/0091/0 prefix, 10 digits starting 6-9, any space/hyphen/dot/bracket grouping
+PHONE = re.compile(r"(?<![\d+])(?:\(?(?:\+|00)?91\)?[\s\-.]?|0)?\(?[6-9](?:[\s\-.()]{0,2}\d){9}(?![\d])")
+_DW = {"zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+       "seven": "7", "eight": "8", "nine": "9", "shunya": "0", "ek": "1", "teen": "3", "char": "4", "chaar": "4",
+       "paanch": "5", "panch": "5", "chhe": "6", "che": "6", "saat": "7", "aath": "8", "nau": "9",
+       "शून्य": "0", "एक": "1", "दो": "2", "तीन": "3", "चार": "4", "पांच": "5", "पाँच": "5", "छह": "6", "छः": "6",
+       "सात": "7", "आठ": "8", "नौ": "9"}
+_DWALT = "|".join(sorted(map(re.escape, _DW), key=len, reverse=True))
+SPELLED = re.compile(rf"(?<![^\W\d_])(?:(?:{_DWALT})[\s,\-]+){{9,11}}(?:{_DWALT})(?![^\W\d_])", re.IGNORECASE)
 
-PLACEHOLDER = re.compile(r"<(PHONE|EMAIL|AADHAAR|PAN)_(\d+)>")
+KINDS = ("PHONE", "EMAIL", "AADHAAR", "PAN", "UPI", "CARD")
+PLACEHOLDER = re.compile(r"<(PHONE|EMAIL|AADHAAR|PAN|UPI|CARD)_(\d+)>")
+
+
+def luhn_ok(num: str) -> bool:
+    total, alt = 0, False
+    for ch in reversed(num):
+        d = int(ch)
+        if alt:
+            d = d * 2 - 9 if d > 4 else d * 2
+        total, alt = total + d, not alt
+    return total % 10 == 0
 
 
 class Redactor:
     def __init__(self):
         self.forward: dict[str, str] = {}  # value -> placeholder
         self.reverse: dict[str, str] = {}  # placeholder -> value
-        self.counts = {"PHONE": 0, "EMAIL": 0, "AADHAAR": 0, "PAN": 0}
+        self.counts = {k: 0 for k in KINDS}
 
     def _ph(self, kind: str, value: str) -> str:
         if value in self.forward:
@@ -62,18 +102,38 @@ class Redactor:
     def redact(self, text: str) -> str:
         if not text:
             return text
-        norm = text.translate(_DEV)  # Devanagari digits -> ASCII (same length, offsets preserved)
-        if norm != text:
-            text = norm
+        text = norm_digits(_ZW.sub("", text))
         text = EMAIL.sub(lambda m: self._ph("EMAIL", m.group(0)), text)
+        text = EMAIL_OBF.sub(lambda m: self._ph("EMAIL", m.group(0)), text)
+        text = UPI.sub(lambda m: self._ph("UPI", m.group(0)), text)
 
-        def _aadhaar(m):
-            digits = m.group(1) + m.group(3) + m.group(4)
-            return self._ph("AADHAAR", m.group(0)) if verhoeff_ok(digits) else m.group(0)
+        def _long(m):
+            d = re.sub(r"\D", "", m.group(0))
+            if len(d) == 16 and (verhoeff_ok(d) or AADHAAR_KW.search(text[max(0, m.start() - 40):m.start()])):
+                return self._ph("AADHAAR", m.group(0))  # 16-digit Aadhaar Virtual ID
+            if luhn_ok(d):
+                return self._ph("CARD", m.group(0))
+            return m.group(0)
 
-        text = AADHAAR.sub(_aadhaar, text)
+        text = LONGNUM.sub(_long, text)
+        text = AADHAAR_GROUPED.sub(lambda m: self._ph("AADHAAR", m.group(0)), text)
+
+        def _bare(m):
+            d = m.group(0)
+            if (d[0] in "23456789" and verhoeff_ok(d)) or AADHAAR_KW.search(text[max(0, m.start() - 40):m.start()]):
+                return self._ph("AADHAAR", d)
+            return d
+
+        text = AADHAAR_BARE.sub(_bare, text)
         text = PAN.sub(lambda m: self._ph("PAN", m.group(0)), text)
         text = PHONE.sub(lambda m: self._ph("PHONE", m.group(0)), text)
+
+        def _spelled(m):
+            d = "".join(_DW[w.lower()] for w in re.findall(_DWALT, m.group(0), re.IGNORECASE))
+            ok = (len(d) == 10 and d[0] in "6789") or (len(d) == 12 and d.startswith("91") and d[2] in "6789")
+            return self._ph("PHONE", m.group(0)) if ok else m.group(0)
+
+        text = SPELLED.sub(_spelled, text)
         return text
 
     @property
@@ -164,14 +224,29 @@ def _stem(w: str) -> str:
     return w
 
 
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+_SPACED = re.compile(r"(?<![^\W_])(?:[^\W\d_][\s.\-_*]){2,}[^\W\d_](?![^\W_])")
+
+
+def topic_normalise(text: str) -> str:
+    """Defeat cheap obfuscation before topic checks: NFKC (homoglyph/fullwidth), zero-width chars,
+    spaced/dotted letters (c.r.y.p.t.o), and leetspeak inside alphanumeric words (cr1pt0)."""
+    t = _ZW.sub("", unicodedata.normalize("NFKC", text or ""))
+    t = _SPACED.sub(lambda m: re.sub(r"[\s.\-_*]", "", m.group(0)), t)
+    t = re.sub(r"[A-Za-z]*[0-9@$][A-Za-z0-9@$]*",
+               lambda m: m.group(0).translate(_LEET) if re.search(r"[A-Za-z]", m.group(0)) else m.group(0), t)
+    return t
+
+
 def keyword_topic_hit(text: str, topics: list[str]) -> str | None:
+    text = topic_normalise(text)
     words = {_stem(w) for w in _WORD.findall(text)}
     low = text.lower()
     for t in topics:
         tl = t.lower().strip()
         if not tl:
             continue
-        if tl in low:
+        if re.search(rf"(?<![^\W_]){re.escape(tl)}(?![^\W_])", low):
             return t
         tw = [_stem(w) for w in _WORD.findall(tl) if w.lower() not in _STOP]
         if tw and all(w in words for w in tw):
@@ -195,9 +270,20 @@ def strip_fences(text: str) -> str:
     return t
 
 
+def _first_json(text: str):
+    t = strip_fences(text)
+    try:
+        return json.loads(t)
+    except json.JSONDecodeError:
+        m = re.search(r"[\[{].*[\]}]", t, re.S)  # "Here is the JSON: {...}"
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
 def validate_json(text: str, schema: dict) -> tuple[bool, str, object]:
     try:
-        obj = json.loads(strip_fences(text))
+        obj = _first_json(text)
     except json.JSONDecodeError as e:
         return False, f"invalid JSON: {e.msg} at pos {e.pos}", None
     errors = sorted(jsonschema.Draft202012Validator(schema).iter_errors(obj), key=lambda e: list(e.path))

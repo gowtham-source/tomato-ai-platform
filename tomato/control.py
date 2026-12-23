@@ -21,6 +21,12 @@ def admin(x_admin_token: str = Header(default=""), token: str = ""):
 
 
 # ----------------------------------------------------------------------------- test hooks
+def _oai_error(status: int, message: str, code: str):
+    from fastapi.responses import JSONResponse
+    return JSONResponse({"error": {"message": message, "type": "invalid_request_error", "code": code, "param": None}},
+                        status_code=status)
+
+
 @api.post("/api/eval/team")
 async def eval_team(request: Request):
     if not settings.enable_eval_hooks:
@@ -29,9 +35,22 @@ async def eval_team(request: Request):
         body = await request.json()
     except Exception:
         body = {}
-    body = body or {}
-    out = auth.create_team(name=body.get("name"), rpm=body.get("rpm"), budget_inr=body.get("budget_inr"),
-                           blocked_topics=body.get("blocked_topics"), policy=body.get("policy") or "cheapest")
+    body = body if isinstance(body, dict) else {}
+    topics = body.get("blocked_topics")
+    if isinstance(topics, str):  # tolerate "a, b" instead of ["a", "b"]
+        topics = [t.strip() for t in topics.split(",")]
+    if topics is not None and not isinstance(topics, list):
+        return _oai_error(400, "blocked_topics must be a list of strings.", "invalid_request")
+    topics = [str(t).strip() for t in (topics or []) if str(t).strip()]
+    try:
+        rpm = None if body.get("rpm") is None else int(float(body["rpm"]))
+        budget = None if body.get("budget_inr") is None else float(body["budget_inr"])
+    except (TypeError, ValueError):
+        return _oai_error(400, "rpm and budget_inr must be numbers.", "invalid_request")
+    if (rpm is not None and rpm < 0) or (budget is not None and budget < 0):
+        return _oai_error(400, "rpm and budget_inr must be >= 0.", "invalid_request")
+    out = auth.create_team(name=body.get("name"), rpm=rpm, budget_inr=budget,
+                           blocked_topics=topics, policy=body.get("policy") or "cheapest")
     return {"api_key": out["api_key"], "team_id": out["team_id"]}
 
 
@@ -45,7 +64,11 @@ async def eval_providers():
 # ----------------------------------------------------------------------------- health / metrics
 @api.get("/healthz")
 async def healthz():
-    return {"ok": True, "providers": router.available_providers()}
+    from .limits import MemoryLimiter, limiter
+    return {"ok": True, "providers": router.available_providers(),
+            "limiter": "memory" if isinstance(limiter, MemoryLimiter) else "redis",
+            "durable_control_plane": bool(settings.redis_url),
+            "vertex_spend_cap_usd": settings.vertex_spend_cap_usd}
 
 
 @api.get("/metrics", response_class=PlainTextResponse)

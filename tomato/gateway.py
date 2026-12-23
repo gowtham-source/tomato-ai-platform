@@ -10,6 +10,7 @@ writes and shadow traffic all run after that, off the request path.
 import asyncio
 import json
 import random
+import re
 import time
 import uuid
 
@@ -20,13 +21,17 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from . import auth, embed, prompts, router, traces
 from .cache import cache
 from .catalog import MODELS, micro_inr, usd_cost
-from .guardrails import (Redactor, StreamRestorer, keyword_topic_hit, message_text, redact_messages,
-                         schema_of, validate_json)
+from .config import settings
+from .guardrails import (Redactor, StreamRestorer, keyword_topic_hit, message_text, redact_messages, topic_normalise,
+                         schema_of, validate_json, strip_fences, redact_text_for_log)
 from .limits import estimate_micro_inr, limiter
 from .providers import UpstreamError, complete, stream, thought_sigs
 
 api = APIRouter()
 TOPIC_THRESHOLD = 0.42  # calibrated on potion-base-8M: on-topic 0.46-0.55, off-topic ~-0.05
+# potion is English-only; non-Latin-script text (Hindi etc.) is checked with multilingual gemini-embedding.
+# Calibrated on Hindi prompts: on-topic 0.80-0.90, off-topic <= 0.736.
+MRL_TOPIC_THRESHOLD = 0.775
 bg_tasks: set = set()
 
 
@@ -81,6 +86,7 @@ def blocked_topic(team: auth.TeamCfg, texts: list[str]) -> tuple[str | None, flo
         if not t.strip():
             continue
         # sentence-level check so a long benign preamble can't dilute a blocked request
+        t = topic_normalise(t)
         for sent in [t] + [s for s in t.replace("?", ".").replace("!", ".").split(".") if len(s.split()) >= 3]:
             v = embed.static_embed_one(sent)
             sims = tv @ v
@@ -90,13 +96,41 @@ def blocked_topic(team: auth.TeamCfg, texts: list[str]) -> tuple[str | None, flo
     return (best_t, best) if best >= TOPIC_THRESHOLD else (None, best)
 
 
+def _non_latin(text: str) -> bool:
+    return any(ch.isalpha() and ord(ch) > 0x24F for ch in text)
+
+
+async def blocked_topic_multilingual(team: auth.TeamCfg, texts: list[str]) -> tuple[str | None, float]:
+    """Second pass for non-Latin-script input only (so English traffic never pays a network call)."""
+    texts = [t for t in texts if t.strip() and _non_latin(t)]
+    if not team.blocked_topics or not texts:
+        return None, 0.0
+    if getattr(team, "topic_mrl", None) is None:
+        tv = await embed.mrl_embed_batch(list(team.blocked_topics))
+        if not tv:
+            return None, 0.0
+        team.topic_mrl = np.asarray(tv, dtype=np.float32)
+    mv = await embed.mrl_embed_batch([t[:2000] for t in texts])
+    if not mv:
+        return None, 0.0
+    sims = np.asarray(mv, dtype=np.float32) @ team.topic_mrl.T
+    i, j = np.unravel_index(int(np.argmax(sims)), sims.shape)
+    best = float(sims[i, j])
+    return (team.blocked_topics[j], best) if best >= MRL_TOPIC_THRESHOLD else (None, best)
+
+
 def normalise_tool_calls_delta(delta: dict, seen: dict) -> None:
     tcs = delta.get("tool_calls")
     if not tcs:
         return
     for i, tc in enumerate(tcs):
         if "index" not in tc:
-            tc["index"] = i
+            # some upstreams omit index and send each parallel call in its own chunk: a new id (or a new
+            # name) means a new call, otherwise it continues the most recent one
+            last = max(seen) if seen else None
+            new_call = tc.get("id") and tc["id"] not in seen.values() or (
+                (tc.get("function") or {}).get("name") and last is not None)
+            tc["index"] = (len(seen) if new_call or last is None else last) if len(tcs) == 1 else i
         idx = tc["index"]
         if idx not in seen:
             tc.setdefault("type", "function")
@@ -169,16 +203,18 @@ async def chat_completions(request: Request):
         return err(400, "Request body must be JSON.", "invalid_json")
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
         return err(400, "'messages' must be a non-empty array.", "invalid_messages", param="messages")
+    if not all(isinstance(m, dict) and isinstance(m.get("role"), str) for m in body["messages"]):
+        return err(400, "Each message must be an object with a 'role'.", "invalid_messages", param="messages")
     hdr = request.headers
     is_stream = bool(body.get("stream"))
     client_wants_usage = bool((body.get("stream_options") or {}).get("include_usage"))
     requested = body.get("model") or "auto"
     chaos = set()
     ch = hdr.get("x-tomato-chaos", "")
-    for part in ch.split(";"):
-        part = part.strip()
-        if part.startswith("fail-provider="):
-            chaos.update(p.strip() for p in part.split("=", 1)[1].split(",") if p.strip())
+    for part in re.split(r"[;&]", ch):
+        k, _, v = part.partition("=")
+        if k.strip().lower().replace("_", "-") in ("fail-provider", "fail-providers"):
+            chaos.update(p.strip().lower() for p in v.split(",") if p.strip())
 
     # ------------------------------------------------------------------ prompt registry
     prompt_slug, prompt_version = None, None
@@ -209,6 +245,8 @@ async def chat_completions(request: Request):
     ctx.guard["pii"] = {k: v for k, v in red.counts.items() if v}
     user_texts = [message_text(m) for m in body["messages"] if m.get("role") == "user"]
     topic, tscore = blocked_topic(team, user_texts[-3:])
+    if not topic:
+        topic, tscore = await blocked_topic_multilingual(team, user_texts[-3:])
     if topic:
         ctx.guard["blocked_topic"] = {"topic": topic, "score": round(tscore, 3)}
         ctx.status, ctx.error = 400, "blocked_topic"
@@ -231,8 +269,8 @@ async def chat_completions(request: Request):
         return err(503, "No provider available for this request.", "no_provider_available", "server_error")
 
     # ------------------------------------------------------------------ admission
-    first_model = chain[0][0]
-    est = estimate_micro_inr(first_model.price_in, first_model.price_out, tin, max_out)
+    # price the reservation at the most expensive model failover could land on, so spend can't overshoot
+    est = max(estimate_micro_inr(m.price_in, m.price_out, tin, max_out) for m, _ in chain)
     adm = await limiter.admit(key.key_hash, key.rpm, team.id, team.budget_micro_inr, team.token_budget,
                               est, tin + min(max_out or 512, 512), ctx.trace_id)
     if not adm.ok:
@@ -292,10 +330,16 @@ async def chat_completions(request: Request):
     model_obj, dep, data = resp
     if schema:
         data = await _schema_repair(ctx, model_obj, dep, body, data, schema, chaos)
+    elif (body.get("response_format") or {}).get("type") == "json_object":
+        m0 = (data.get("choices") or [{}])[0].get("message") or {}
+        if isinstance(m0.get("content"), str):
+            m0["content"] = strip_fences(m0["content"])
     _account(ctx, model_obj, dep, data)
     msg = (data.get("choices") or [{}])[0].get("message") or {}
-    redacted_out = msg.get("content") or json.dumps(msg.get("tool_calls") or "")
-    if ns_key and eligible and not msg.get("tool_calls") and data["choices"][0].get("finish_reason") in ("stop", None):
+    # the model can *generate* new PII: redact it for the trace store too
+    redacted_out = redact_text_for_log(msg.get("content") or json.dumps(msg.get("tool_calls") or ""))
+    schema_ok = (data.get("tomato") or {}).get("schema_valid", True)
+    if ns_key and eligible and schema_ok and not msg.get("tool_calls") and data["choices"][0].get("finish_reason") in ("stop", None):
         _bg(cache.store(team.id, ns_key, last_user, json.loads(json.dumps(data)), team.cache_ttl_s, data.get("model")))
     for ch_ in data.get("choices") or []:
         restore_message(ch_.get("message") or {}, red)
@@ -322,7 +366,13 @@ def _resp_headers(ctx: Ctx) -> dict:
 async def _dispatch_once(ctx: Ctx, chain, body, chaos):
     """Non-streaming dispatch with retry + failover. Returns (model, dep, data) or an error JSONResponse."""
     last_err = None
+    rejected, first_client_err = set(), None
     for model_obj, dep in chain:
+        if model_obj.name in rejected:
+            continue
+        if (time.perf_counter() - ctx.t0) > settings.request_deadline_s - 3:
+            ctx.attempts.append({"skipped": "deadline"})
+            break
         br = router.breakers[dep.provider]
         rb = router.retry_budgets[dep.provider]
         tries = 0
@@ -335,7 +385,9 @@ async def _dispatch_once(ctx: Ctx, chain, body, chaos):
             hl.inflight += 1
             t = time.perf_counter()
             try:
-                data = await complete(dep.provider, dep.upstream_model, body, chaos)
+                remaining = settings.request_deadline_s - (time.perf_counter() - ctx.t0)
+                data = await complete(dep.provider, dep.upstream_model, body, chaos,
+                                      timeout=max(3.0, min(settings.upstream_total_timeout_s, remaining)))
                 dt = (time.perf_counter() - t) * 1000
                 ctx.upstream_ms += dt
                 hl.observe(dt)
@@ -360,29 +412,42 @@ async def _dispatch_once(ctx: Ctx, chain, body, chaos):
                 ctx.attempts.append({"provider": dep.provider, "model": model_obj.name, "status": e.status,
                                      "error": e.message[:200], "chaos": e.chaos, "ms": round(dt, 1)})
                 if not e.chaos:
-                    if e.kind in ("retryable", "provider_fatal"):
+                    if e.status == 429:  # quota is per model/deployment: cool it down, don't trip the provider
+                        router.h(dep, model_obj).rate_limited(e.retry_after)
+                        br.release_probe()
+                    elif e.kind in ("retryable", "provider_fatal"):
                         br.failure(hard=e.kind == "provider_fatal")
                     else:
                         br.release_probe()
+                if not e.failover and e.status in (400, 422) and len(rejected) < 2:
+                    rejected.add(model_obj.name)  # this model rejected the request shape: try a different model
+                    first_client_err = first_client_err or e
+                    break
                 if not e.failover:
                     return err(e.status, f"Upstream rejected the request: {e.message}", "upstream_client_error")
                 if (e.kind == "retryable" and not e.chaos and tries < 1 and (e.retry_after or 0) <= 2
-                        and rb.try_spend()):
+                        and e.status != 429 and dt < 5000 and rb.try_spend()):
                     tries += 1
                     await router.sleep_backoff(tries, e.retry_after)
                     continue
                 break
             finally:
                 hl.inflight -= 1
+    if first_client_err is not None and (last_err is None or not last_err.failover):
+        e = first_client_err
+        ctx.status, ctx.error = e.status, e.message[:300]
+        return err(e.status, f"Upstream rejected the request: {e.message}", "upstream_client_error")
     ctx.status, ctx.error = 503, f"all providers failed: {last_err.message if last_err else 'none available'}"
     return err(503, "All upstream providers failed for this request.", "upstream_unavailable", "server_error")
 
 
 async def _schema_repair(ctx, model_obj, dep, body, data, schema, chaos):
     msg = data["choices"][0].get("message") or {}
-    ok, why, _ = validate_json(msg.get("content") or "", schema)
+    ok, why, obj = validate_json(msg.get("content") or "", schema)
     ctx.guard["schema"] = {"valid_first": ok}
-    if ok:
+    if ok:  # return clean JSON even if the model wrapped it in fences or prose
+        msg["content"] = json.dumps(obj, ensure_ascii=False)
+        data["tomato"] = {"schema_valid": True, "repair_attempted": False}
         return data
     repair = dict(body)
     repair["messages"] = list(body["messages"]) + [
@@ -396,16 +461,16 @@ async def _schema_repair(ctx, model_obj, dep, body, data, schema, chaos):
         ctx.upstream_ms += (time.perf_counter() - t) * 1000
     except UpstreamError as e:
         ctx.guard["schema"].update(repaired=False, error=e.message[:200])
+        data["tomato"] = {"schema_valid": False, "repair_attempted": True}
         return data
     u1, u2 = data.get("usage") or {}, fixed.get("usage") or {}
     fixed["usage"] = {k: (u1.get(k) or 0) + (u2.get(k) or 0) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
     fixed["model"] = model_obj.name
     fmsg = fixed["choices"][0].get("message") or {}
-    ok2, why2, _ = validate_json(fmsg.get("content") or "", schema)
+    ok2, why2, obj2 = validate_json(fmsg.get("content") or "", schema)
     ctx.guard["schema"].update(repaired=True, valid_after_repair=ok2, errors=None if ok2 else why2[:300])
     if ok2:
-        from .guardrails import strip_fences
-        fmsg["content"] = strip_fences(fmsg["content"])
+        fmsg["content"] = json.dumps(obj2, ensure_ascii=False)
     fixed["tomato"] = {"schema_valid": ok2, "repair_attempted": True}
     return fixed
 
@@ -443,7 +508,13 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
     """Fail over freely until the first upstream chunk arrives; only then commit HTTP 200 to the client."""
     opened = None
     last_err = None
+    rejected, first_client_err = set(), None
     for model_obj, dep in chain:
+        if model_obj.name in rejected:
+            continue
+        if (time.perf_counter() - ctx.t0) > settings.request_deadline_s - 3:
+            ctx.attempts.append({"skipped": "deadline"})
+            break
         br = router.breakers[dep.provider]
         rb = router.retry_budgets[dep.provider]
         tries = 0
@@ -469,16 +540,24 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
                 ctx.attempts.append({"provider": dep.provider, "model": model_obj.name, "status": e.status,
                                      "error": e.message[:200], "chaos": e.chaos, "ms": round(dt, 1)})
                 if not e.chaos:
-                    if e.kind in ("retryable", "provider_fatal"):
+                    if e.status == 429:  # quota is per model/deployment: cool it down, don't trip the provider
+                        router.h(dep, model_obj).rate_limited(e.retry_after)
+                        br.release_probe()
+                    elif e.kind in ("retryable", "provider_fatal"):
                         br.failure(hard=e.kind == "provider_fatal")
                     else:
                         br.release_probe()
+                if not e.failover and e.status in (400, 422) and len(rejected) < 2:
+                    rejected.add(model_obj.name)  # this model rejected the request shape: try a different model
+                    first_client_err = first_client_err or e
+                    break
                 if not e.failover:
                     await limiter.settle(ctx.trace_id, team.id, 0, 0)
                     ctx.status, ctx.error = e.status, e.message[:300]
                     _finish_trace(ctx, team, key, body, requested, policy, True, hdr, prompt_slug, prompt_version, "", experiment)
                     return err(e.status, f"Upstream rejected the request: {e.message}", "upstream_client_error")
-                if e.kind == "retryable" and not e.chaos and tries < 1 and (e.retry_after or 0) <= 2 and rb.try_spend():
+                if (e.kind == "retryable" and not e.chaos and tries < 1 and (e.retry_after or 0) <= 2
+                        and e.status != 429 and dt < 5000 and rb.try_spend()):
                     tries += 1
                     await router.sleep_backoff(tries, e.retry_after)
                     continue
@@ -487,6 +566,11 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
             break
     if not opened:
         await limiter.settle(ctx.trace_id, team.id, 0, 0)
+        if first_client_err is not None and (last_err is None or not last_err.failover):
+            ctx.status, ctx.error = first_client_err.status, first_client_err.message[:300]
+            _finish_trace(ctx, team, key, body, requested, policy, True, hdr, prompt_slug, prompt_version, "", experiment)
+            return err(first_client_err.status, f"Upstream rejected the request: {first_client_err.message}",
+                       "upstream_client_error")
         ctx.status, ctx.error = 503, f"all providers failed: {last_err.message if last_err else 'none'}"
         _finish_trace(ctx, team, key, body, requested, policy, True, hdr, prompt_slug, prompt_version, "", experiment)
         return err(503, "All upstream providers failed for this request.", "upstream_unavailable", "server_error")
@@ -565,6 +649,11 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
         finally:
             hl.inflight -= 1
             ctx.upstream_ms += (time.perf_counter() - t_stream) * 1000
+            if ctx.status != 200:  # client gone / upstream broken: close the upstream stream now, don't wait for GC
+                try:
+                    await asyncio.wait_for(gen.aclose(), 2)
+                except BaseException:  # noqa: BLE001  (incl. CancelledError: the original exception still propagates)
+                    pass
             if usage is None:  # disconnected / failed: bill what was streamed so broken connections can't dodge budgets
                 usage = {"prompt_tokens": est_tokens(body), "completion_tokens": max(0, len("".join(content_parts)) // 4)}
                 ctx.usage_estimated = True
@@ -572,7 +661,7 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
             _account(ctx, model_obj, dep, data)
             text = "".join(content_parts)
             _bg(limiter.settle(ctx.trace_id, team.id, ctx.cost, ctx.tokens_in + ctx.tokens_out))
-            out_for_trace = text or json.dumps(list(tool_acc.values()))
+            out_for_trace = redact_text_for_log(text or json.dumps(list(tool_acc.values())))
             _finish_trace(ctx, team, key, body, requested, policy, True, hdr, prompt_slug, prompt_version, out_for_trace, experiment)
             if ns_key and text and not tool_acc and finish == "stop" and ctx.status == 200:
                 full = {"id": cid, "object": "chat.completion", "created": created, "model": model_obj.name,

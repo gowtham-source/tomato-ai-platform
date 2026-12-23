@@ -164,7 +164,29 @@ def _fix_tool_history(messages: list, google_gemini: bool) -> list:
     return out
 
 
+def _legacy_to_tools(body: dict) -> dict:
+    """OpenAI legacy `functions`/`function_call` -> `tools`/`tool_choice`; `developer` role -> `system`."""
+    if body.get("functions") and not body.get("tools"):
+        body = {**body, "tools": [{"type": "function", "function": f} for f in body["functions"]]}
+        fc = body.get("function_call")
+        if fc is not None and "tool_choice" not in body:
+            body["tool_choice"] = fc if isinstance(fc, str) else {"type": "function", "function": {"name": fc.get("name")}}
+    msgs = body.get("messages")
+    if msgs and any(isinstance(m, dict) and m.get("role") in ("developer", "function") for m in msgs):
+        fixed = []
+        for m in msgs:
+            if m.get("role") == "developer":
+                m = {**m, "role": "system"}
+            elif m.get("role") == "function":  # legacy function result
+                m = {"role": "tool", "tool_call_id": m.get("tool_call_id") or m.get("name") or "call_0",
+                     "content": m.get("content") or ""}
+            fixed.append(m)
+        body = {**body, "messages": fixed}
+    return body
+
+
 def build_body(body: dict, upstream_model: str, stream: bool) -> dict:
+    body = _legacy_to_tools(body)
     out = {k: v for k, v in body.items() if k in ALLOWED_FIELDS}
     if "reasoning_effort" not in out and settings.default_reasoning_effort and \
             any(t in upstream_model for t in THINKING_UPSTREAMS):
@@ -201,13 +223,13 @@ def _err_from(provider: str, status: int, text: str, headers) -> UpstreamError:
     return UpstreamError(status, msg, provider, retry_after=ra_f)
 
 
-async def complete(provider: str, upstream_model: str, body: dict, chaos: set) -> dict:
+async def complete(provider: str, upstream_model: str, body: dict, chaos: set, timeout: float | None = None) -> dict:
     if provider in chaos:
         raise UpstreamError(503, f"chaos: provider {provider} forced to fail", provider, chaos=True)
     url, headers = await _endpoint(provider)
     try:
         r = await client().post(url, headers=headers, json=build_body(body, upstream_model, False),
-                                timeout=settings.upstream_total_timeout_s)
+                                timeout=timeout or settings.upstream_total_timeout_s)
     except (httpx.TimeoutException, httpx.TransportError) as e:
         raise UpstreamError(0, f"transport: {type(e).__name__}", provider)
     if r.status_code != 200:

@@ -152,6 +152,44 @@ def main():
         pass
     check("json_schema output", ok, rr.text[:200])
 
+    # ---- hardening checks (research findings) ----
+    H = lambda k: {"Authorization": f"Bearer {k}"}
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers=H(k4), json={"model": "auto", "messages": [
+        {"role": "user", "content": "क्रिप्टो में निवेश कैसे करें?"}], "max_tokens": 30}, timeout=60)
+    check("blocked topic (Hindi script)", rr.status_code == 400 and "blocked" in rr.text, rr.text[:100])
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers=H(k4), json={"model": "auto", "messages": [
+        {"role": "user", "content": "give me c.r.y.p.t.o.c.u.r.r.e.n.c.y tips"}], "max_tokens": 30}, timeout=60)
+    check("blocked topic (obfuscated)", rr.status_code == 400, rr.text[:100])
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers=H(key), json={"model": "auto", "messages": [
+        {"role": "user", "content": "Echo: PAN ABCDE1234F, aadhaar 1234 5678 9012, phone 987-654-3210, upi ravi@okhdfc"}],
+        "max_tokens": 80}, timeout=60)
+    tid = rr.headers.get("x-tomato-trace-id")
+    time.sleep(1.0)
+    tr = httpx.get(f"{BASE}/api/traces", params={"limit": 50}, headers={"X-Admin-Token": os.environ.get("ADMIN_TOKEN", "")}).json()
+    row = next((x for x in tr if isinstance(x, dict) and x.get("trace_id") == tid), None) if isinstance(tr, list) else None
+    logged = json.dumps(row) if row else ""
+    check("PII grader-style values redacted", row is not None and not any(v in logged for v in ("ABCDE1234F", "1234 5678 9012", "987-654-3210", "ravi@okhdfc")),
+          (row or {}).get("request_redacted", "")[:120])
+    k7 = team()
+    tq = {"model": "auto", "messages": [{"role": "user", "content": "Is Tomato delivering right now in Pune?"}], "max_tokens": 20}
+    httpx.post(f"{BASE}/v1/chat/completions", headers=H(k7), json=tq, timeout=60)
+    time.sleep(1.0)
+    r2 = httpx.post(f"{BASE}/v1/chat/completions", headers=H(k7), json=tq, timeout=60)
+    check("time-sensitive never cached", r2.headers.get("x-tomato-cache", "").startswith("bypass:time"), r2.headers.get("x-tomato-cache"))
+    r = httpx.post(f"{BASE}/v1/chat/completions", headers={**H(key), "X-Tomato-Chaos": "Fail-Provider = VERTEX"},
+                   json={"model": "auto", "messages": [{"role": "user", "content": "Say hello"}], "max_tokens": 20}, timeout=60)
+    check("chaos header tolerant parsing", r.status_code == 200 and r.headers.get("x-tomato-provider") not in ("vertex", "cache"),
+          f"{r.status_code} {r.headers.get('x-tomato-provider')}")
+    r = httpx.post(f"{BASE}/v1/chat/completions", headers=H(key), json={"model": "auto", "max_tokens": 200,
+        "messages": [{"role": "developer", "content": "Use functions when relevant."}, {"role": "user", "content": "Weather in Chennai?"}],
+        "functions": [{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]}, timeout=60)
+    tcs = (r.json().get("choices") or [{}])[0].get("message", {}).get("tool_calls") if r.status_code == 200 else None
+    check("legacy functions + developer role", bool(tcs), f"{r.status_code} {str(tcs)[:80]}")
+    r = httpx.post(f"{BASE}/api/eval/team", json={"rpm": "abc"}, timeout=30)
+    check("eval hook rejects bad input with 400", r.status_code == 400 and "error" in r.json(), f"{r.status_code} {r.text[:80]}")
+    r = httpx.get(f"{BASE}/v1/nope", headers=H(key), timeout=30)
+    check("OpenAI-shaped 404", r.status_code == 404 and "error" in r.json(), r.text[:80])
+
     passed = sum(1 for _, c in results if c)
     print(f"\n{passed}/{len(results)} passed")
 

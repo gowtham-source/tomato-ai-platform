@@ -39,10 +39,29 @@ MAX_PER_NS = 5000
 _NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _ID = re.compile(r"\b(?=[A-Za-z0-9\-]*\d)[A-Za-z0-9][A-Za-z0-9\-]{3,}\b")
 _NEG = {"not", "no", "never", "dont", "don't", "doesnt", "doesn't", "isnt", "isn't", "cannot", "can't",
-        "won't", "without", "nahi", "nahin", "mat", "नहीं", "मत"}
+        "won't", "wont", "without", "didnt", "didn't", "havent", "haven't", "hasnt", "hasn't", "wasnt", "wasn't",
+        "werent", "weren't", "arent", "aren't", "couldnt", "couldn't", "shouldnt", "shouldn't", "wouldnt",
+        "wouldn't", "except", "excluding", "avoid", "nor", "none", "nahi", "nahin", "mat", "bina", "नहीं", "मत", "बिना"}
 _POLARITY = {"cancel", "refund", "return", "replace", "upgrade", "downgrade", "increase", "decrease",
              "add", "remove", "delete", "enable", "disable", "buy", "sell", "before", "after", "min",
-             "max", "minimum", "maximum", "more", "less", "yesterday", "today", "tomorrow"}
+             "max", "minimum", "maximum", "more", "less", "yesterday", "today", "tomorrow",
+             "cheap", "cheaper", "cheapest", "costly", "costlier", "expensive", "best", "worst", "better", "worse",
+             "under", "over", "above", "below", "first", "last", "higher", "lower", "highest", "lowest", "most",
+             "least", "fastest", "slowest", "veg", "non", "nonveg", "vegan", "jain", "halal", "spicy", "mild",
+             "start", "stop", "open", "close", "closed", "accept", "reject", "allow", "block", "send", "receive"}
+_NUMWORDS = {"zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7",
+             "eight": "8", "nine": "9", "ten": "10", "eleven": "11", "twelve": "12", "twenty": "20", "thirty": "30",
+             "fifty": "50", "hundred": "100", "thousand": "1000", "lakh": "100000", "crore": "10000000",
+             "dozen": "12", "half": "0.5", "double": "x2", "triple": "x3"}
+_UNITS = {"kg", "g", "gm", "gram", "grams", "mg", "ml", "l", "litre", "liter", "km", "m", "metre", "meter", "mile",
+          "miles", "min", "mins", "minute", "minutes", "hr", "hrs", "hour", "hours", "day", "days", "week", "weeks",
+          "month", "months", "year", "years", "inr", "usd", "rs", "rupees", "dollars", "percent", "%", "cal", "kcal"}
+# answers to these depend on *when* they're asked: never served from cache
+_TEMPORAL = {"now", "today", "tonight", "currently", "current", "latest", "live", "right now", "abhi", "aaj",
+             "eta", "this week", "this month", "this year", "yesterday", "tomorrow", "recent", "recently",
+             "where is my order", "status of my order", "आज", "अभी", "अब"}
+_HINGLISH = {"hai", "kya", "mera", "meri", "mujhe", "kaise", "kab", "kitna", "kitne", "chahiye", "karo", "karna",
+             "nahi", "kyun", "kahan", "aap", "hum", "wala", "wali", "ho", "gaya", "gayi", "raha", "rahi"}
 _WS = re.compile(r"\s+")
 
 
@@ -54,10 +73,28 @@ def slot_signature(text: str) -> str:
     t = text.lower().replace("₹", " inr ").replace("rs.", " inr ")
     nums = sorted(n.replace(",", "") for n in _NUM.findall(t))
     ids = sorted(i for i in _ID.findall(t) if not i.replace(",", "").replace(".", "").isdigit())
-    words = set(re.findall(r"[^\W_]+(?:'[a-z]+)?", t, re.UNICODE))
-    neg = sorted(words & _NEG)
+    toks = re.findall(r"[^\W_]+(?:'[a-z]+)?|%", t, re.UNICODE)
+    words = set(toks)
+    nums = sorted(nums + [_NUMWORDS[w] for w in toks if w in _NUMWORDS])
+    neg = sorted(words & _NEG) or any(w.endswith("n't") for w in words)
     pol = sorted(words & _POLARITY)
-    return json.dumps([nums, ids, bool(neg), pol], separators=(",", ":"))
+    units = sorted(words & _UNITS)
+    return json.dumps([nums, ids, bool(neg), pol, units, script_tag(text)], separators=(",", ":"))
+
+
+def script_tag(text: str) -> str:
+    """Language/script partition so a Hindi question is never answered from an English cache entry."""
+    letters = [c for c in text if c.isalpha()]
+    if letters and sum(1 for c in letters if ord(c) > 0x24F) / len(letters) > 0.2:
+        return "indic"
+    words = set(re.findall(r"[a-z]+", text.lower()))
+    return "hinglish" if len(words & _HINGLISH) >= 2 else "latin"
+
+
+def is_temporal(text: str) -> bool:
+    t = " " + normalise(text) + " "
+    words = set(re.findall(r"[^\W_]+", t, re.UNICODE))
+    return bool(words & _TEMPORAL) or any(" " + p + " " in t for p in _TEMPORAL if " " in p)
 
 
 @dataclass
@@ -120,13 +157,20 @@ class SemanticCache:
         msgs = body.get("messages") or []
         if not msgs or msgs[-1].get("role") != "user":
             return False, "last_not_user"
+        for m in msgs:  # images/audio/files: the text alone doesn't identify the request
+            c = m.get("content")
+            if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") not in (None, "text") for p in c):
+                return False, "non_text_content"
+        if is_temporal(message_text(msgs[-1])):
+            return False, "time_sensitive"
         return True, ""
 
     @staticmethod
     def namespace_key(team: str, body: dict, route_key: str, prompt_ref: str) -> str:
         msgs = body.get("messages") or []
         ctx = [(m.get("role"), message_text(m)) for m in msgs[:-1]]
-        blob = json.dumps([team, route_key, prompt_ref, body.get("response_format"), ctx], sort_keys=True, default=str)
+        gen = [body.get(k) for k in ("max_tokens", "max_completion_tokens", "stop", "seed", "tool_choice", "reasoning_effort")]
+        blob = json.dumps([team, route_key, prompt_ref, body.get("response_format"), gen, ctx], sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()
 
     def _ns(self, key):

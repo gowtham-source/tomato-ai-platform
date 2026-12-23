@@ -18,8 +18,10 @@ services:
         value: "false"
       - key: ADMIN_TOKEN
         generateValue: true
+      - key: LIMITER_BACKEND         # budgets + RPM in Redis: survive web-instance restarts
+        value: redis
       - key: VERTEX_SPEND_CAP_USD
-        value: "20"
+        value: "70"
       - key: REDIS_URL
         fromService:
           type: keyvalue

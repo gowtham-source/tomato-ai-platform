@@ -31,6 +31,7 @@ class TeamCfg:
     shadow_pct: float
     ab_split: dict | None = None
     topic_vecs: object = None  # lazily computed static embeddings of blocked topics
+    topic_mrl: object = None  # lazily computed multilingual (gemini-embedding) vectors, non-Latin input only
 
 
 @dataclass
@@ -107,6 +108,6 @@ def get_team(team_id: str) -> TeamCfg | None:
         ab_split=json.loads(r["ab_split"]) if r["ab_split"] else None,
     )
     if old is not None and old.blocked_topics == cfg.blocked_topics:
-        cfg.topic_vecs = old.topic_vecs
+        cfg.topic_vecs, cfg.topic_mrl = old.topic_vecs, old.topic_mrl
     _teams[team_id] = (now, cfg)
     return cfg

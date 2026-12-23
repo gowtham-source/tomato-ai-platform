@@ -67,6 +67,7 @@ class DB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.lock = threading.RLock()
+        self.write_hooks: list = []  # called with the SQL of every write (used by durable.py)
         with self.lock:
             self.conn.executescript(SCHEMA)
 
@@ -81,7 +82,10 @@ class DB:
     def x(self, sql: str, args=()) -> int:
         with self.lock:
             cur = self.conn.execute(sql, args)
-            return cur.lastrowid
+            rid = cur.lastrowid
+        for h in self.write_hooks:
+            h(sql)
+        return rid
 
     def many(self, sql: str, rows: list) -> None:
         with self.lock:

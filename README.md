@@ -138,7 +138,7 @@ for both ₹ and tokens, then **reserves**. Settlement replaces the reservation 
 **provider's own `usage`** (prompt and completion tokens, with a cached-token discount). The Redis backend is a single
 `EVALSHA` Lua script using the Redis server's `TIME`. Settlement is idempotent, so a late settle can't double-refund
 (tested with fakeredis). The estimate uses `min(max_tokens, 512)` + 10%, so one big `max_tokens` can't lock 10× the
-real cost. Separately, a **hard USD cap on Google Cloud spend** (`VERTEX_SPEND_CAP_USD`, default $20) is persisted in
+real cost. Separately, a **hard USD cap on Google Cloud spend** (`VERTEX_SPEND_CAP_USD`, default $70) is persisted in
 Redis, so it survives PaaS restarts. Once it's reached, Vertex is removed from routing.
 
 **M4 Semantic cache** (`tomato/cache.py`): see [How the cache avoids wrong answers](#3-how-do-you-stop-the-cache-from-serving-a-wrong-answer).

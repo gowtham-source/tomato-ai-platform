@@ -56,13 +56,15 @@ class Settings:
     # admin API / console / MCP auth. Off for the demo deployment; set ADMIN_AUTH=true to require ADMIN_TOKEN.
     admin_auth = os.getenv("ADMIN_AUTH", "false").lower() in ("1", "true", "yes")
     google_credentials = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "")
-    vertex_spend_cap_usd = float(os.getenv("VERTEX_SPEND_CAP_USD", "20"))
+    vertex_spend_cap_usd = float(os.getenv("VERTEX_SPEND_CAP_USD", "70"))
     usd_inr = float(os.getenv("USD_INR", "92.35"))
     mock_upstream_url = os.getenv("MOCK_UPSTREAM_URL", "")  # enables the "mock" provider
     enable_mock_provider = _b("ENABLE_MOCK_PROVIDER")
     # resilience
     upstream_ttft_timeout_s = float(os.getenv("UPSTREAM_TTFT_TIMEOUT_S", "20"))
     upstream_total_timeout_s = float(os.getenv("UPSTREAM_TOTAL_TIMEOUT_S", "90"))
+    # whole-request budget across retries + failover (non-stream); keeps worst case under client timeouts
+    request_deadline_s = float(os.getenv("REQUEST_DEADLINE_S", "55"))
     # cache
     cache_threshold = float(os.getenv("CACHE_THRESHOLD", "0.92"))
     cache_ttl_s = int(os.getenv("CACHE_TTL_S", "3600"))

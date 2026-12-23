@@ -34,6 +34,13 @@ class DeployHealth:
     ewma_ttft: float
     last: float = field(default_factory=time.monotonic)
     inflight: int = 0
+    cooldown_until: float = 0.0  # per-deployment 429 cooldown (quota is per model, not per provider)
+
+    def rate_limited(self, retry_after: float | None) -> None:
+        self.cooldown_until = time.monotonic() + min(max(retry_after or 0.0, 5.0), 60.0)
+
+    def cooling(self) -> bool:
+        return time.monotonic() < self.cooldown_until
 
     def observe(self, ttft_ms: float) -> None:
         now = time.monotonic()
@@ -271,6 +278,8 @@ def _policy_chain(policy, tokens_in, max_out, needs_tools, needs_schema, usable,
         deps = [d for d in m.deployments if d.provider in usable]
         deps.sort(key=lambda d: h(d, m).score())
         chain.extend((m, d) for d in deps)
+    # deployments in a 429 cooldown go to the back of the chain (still usable as a last resort)
+    chain.sort(key=lambda md: h(md[1], md[0]).cooling())
     # interleave so that a provider failure doesn't walk through every model of the same provider first
     return _diversify(chain)
 
