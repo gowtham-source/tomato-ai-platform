@@ -82,18 +82,30 @@ def check_refund_policy(order_id: str, reason: str) -> dict:
     return {"eligible": False, "rule": "no_policy_match", "advice": "Escalate if the customer insists."}
 
 
-def process_refund(order_id: str, amount_inr: float, method: str) -> dict:
-    pol = check_refund_policy(order_id, "missing")  # re-validate server side, never trust the model
+def process_refund(order_id: str, amount_inr: float, method: str, reason: str = "") -> dict:
+    """Server-side enforcement: the policy is re-evaluated here (with the reason the agent checked) and the
+    refund is refused unless eligible and within the policy maximum. The model can't skip or exceed it."""
     o = lookup_order(order_id)
-    remaining = o.get("amount_inr", 0) - o.get("refunded_inr", 0)
-    if amount_inr <= 0 or amount_inr > remaining:
-        return {"ok": False, "error": f"amount must be between 1 and {remaining}"}
+    if "error" in o:
+        return {"ok": False, "error": o["error"]}
+    pol = check_refund_policy(order_id, reason or "")
+    if not pol.get("eligible"):
+        return {"ok": False, "error": f"not eligible under the refund policy (rule: {pol.get('rule')})",
+                "advice": pol.get("advice", "")}
+    try:
+        amount = float(amount_inr)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "amount_inr must be a number"}
+    cap = int(pol["max_refund_inr"])
+    if not 1 <= amount <= cap:
+        return {"ok": False, "error": f"amount must be between 1 and {cap} (policy maximum, rule {pol['rule']})"}
+    amt, method = int(amount), pol.get("method", method)
     con = init_db()
-    con.execute("INSERT INTO refunds(order_id, amount_inr, method, ts) VALUES(?,?,?,?)", (o["order_id"], int(amount_inr), method, time.time()))
-    con.execute("UPDATE orders SET refunded_inr = refunded_inr + ? WHERE order_id=?", (int(amount_inr), o["order_id"]))
+    con.execute("INSERT INTO refunds(order_id, amount_inr, method, ts) VALUES(?,?,?,?)", (o["order_id"], amt, method, time.time()))
+    con.execute("UPDATE orders SET refunded_inr = refunded_inr + ? WHERE order_id=?", (amt, o["order_id"]))
     con.commit()
-    return {"ok": True, "refund_id": f"RF-{uuid.uuid4().hex[:8].upper()}", "amount_inr": int(amount_inr), "method": method,
-            "eta": "2-4 business days" if method == "original_payment" else "instant"}
+    return {"ok": True, "refund_id": f"RF-{uuid.uuid4().hex[:8].upper()}", "amount_inr": amt, "method": method,
+            "rule": pol["rule"], "eta": "2-4 business days" if method == "original_payment" else "instant"}
 
 
 def escalate_ticket(order_id: str, notes: str) -> dict:
@@ -142,6 +154,7 @@ async def run_conversation(user_message: str, chaos: str | None = None, base_url
     client = AsyncOpenAI(base_url=f"{base_url}/v1", api_key=api_key or _api_key(), default_headers=headers, max_retries=0)
     messages = [{"role": "user", "content": user_message}]
     transcript = [{"role": "user", "content": user_message}]
+    reasons: dict[str, str] = {}  # order -> reason the agent checked the policy with (run-scoped)
     emit = on_event or (lambda e: None)
     t0 = time.perf_counter()
     for step in range(max_steps):
@@ -173,7 +186,13 @@ async def run_conversation(user_message: str, chaos: str | None = None, base_url
         for c in calls.values():
             try:
                 args = json.loads(c["arguments"] or "{}")
-                result = TOOL_IMPLS[c["name"]](**args)
+                if c["name"] == "process_refund":
+                    args.pop("reason", None)  # the reason comes from the policy check, never from the model here
+                if c["name"] == "check_refund_policy":
+                    reasons[str(args.get("order_id", "")).strip().upper()] = str(args.get("reason", ""))
+                kw = {"reason": reasons.get(str(args.get("order_id", "")).strip().upper(), "")} \
+                    if c["name"] == "process_refund" else {}
+                result = TOOL_IMPLS[c["name"]](**args, **kw)
             except Exception as e:
                 args, result = c["arguments"], {"error": str(e)}
             transcript.append({"role": "tool", "name": c["name"], "args": args, "result": result, "model": served})

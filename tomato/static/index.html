@@ -192,8 +192,8 @@
   <h2>Test results</h2>
   <p class="sub">All numbers are measured. The live suite ran against this public deployment.</p>
   <div class="grid g4">
-    <div class="card kpi"><div class="l">Live contract suite (Render)</div><div class="v ok">33 / 33</div></div>
-    <div class="card kpi"><div class="l">Unit tests</div><div class="v ok">40 / 40</div></div>
+    <div class="card kpi"><div class="l">Live contract suite (Render)</div><div class="v ok">37 / 37</div></div>
+    <div class="card kpi"><div class="l">Unit tests</div><div class="v ok">79 / 79</div></div>
     <div class="card kpi"><div class="l">Load test success</div><div class="v ok">500 / 500</div></div>
     <div class="card kpi"><div class="l">Overhead p95 @ 50 streams</div><div class="v">4.0 <small>ms</small></div></div>
   </div>
@@ -330,6 +330,7 @@ for chunk in r: print(chunk.choices[0].delta.content or "", end="")</pre></detai
     <div class="card"><h3>N11 · Hedged streams</h3><p>Each deployment learns its own TTFT distribution. No first token by about its p95 → one backup on a different provider races it, first token wins. Under a 5 s brownout: 1.98 s instead of 6.25 s, for at most 10% extra calls.</p></div>
     <div class="card"><h3>N12 · Single-flight</h3><p>The same question arriving while its first copy is still upstream would miss the cache and pay again. It now waits for that answer: 5 identical concurrent requests, 1 upstream call, the rest ₹0.</p></div>
     <div class="card"><h3>N13 · Output topic guard</h3><p>Replies are checked against blocked topics too, before each streamed chunk leaves: keywords per chunk (0.1 ms), static cosine per sentence. A drifting reply ends with <code>finish_reason: content_filter</code>.</p></div>
+    <div class="card"><h3>N14 · Weak-spot audit, 23 fixes</h3><p>An independent audit wrote a repro for every suspicion. Fixed: a negative <code>max_tokens</code> that corrupted the Redis budget, breaker probes leaked by disconnects, topic bypass via system/tool turns, n&gt;1 and tool-argument output leaks, 28&times; budget overshoot (now &le; 1&times; with an atomic clamp), and more. <a href="https://github.com/gowtham-source/tomato-ai-platform/blob/main/docs/FINDINGS.md">Findings log</a>.</p></div>
     <div class="card"><h3>N9 · Self-healing provider set</h3><p>Billing and credential failures hard-disable a provider. A 5-minute re-probe re-admits it only once it really works, so there's no flapping.</p></div>
   </div>
 </section>

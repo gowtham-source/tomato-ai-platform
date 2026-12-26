@@ -42,33 +42,42 @@ def norm_digits(text: str) -> str:
     return "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() and not ch.isascii() else ch for ch in text)
 
 
-EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+# also "ravi @ gmail.com" and the fullwidth at-sign
+EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+ ?[@\uff20] ?[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 # "ravi at gmail dot com", "ravi[at]gmail[dot]com"
 EMAIL_OBF = re.compile(r"\b[A-Za-z0-9._%+\-]+\s*(?:\[at\]|\(at\)|\{at\}|\sat\s)\s*[A-Za-z0-9\-]+"
                        r"(?:\s*(?:\[dot\]|\(dot\)|\{dot\}|\sdot\s|\.)\s*[A-Za-z]{2,})+\b", re.IGNORECASE)
 # UPI VPA: handle@psp (no TLD, so EMAIL misses it)
+# PSP handles: the known list plus the families banks use for new ones (*bank, *pay, *upi, ok*, pt*, wa*, yes*)
 UPI = re.compile(r"(?<![\w.\-])[A-Za-z0-9.\-_]{2,}@(?:ok[a-z]+|ybl|ibl|axl|upi|paytm|apl|yapl|pt[a-z]+|icici|sbi|"
-                 r"hdfcbank|axisbank|kotak|freecharge|airtel|jio|ikwik|abfspay|naviaxis|superyes|slc|fbl|kbl|"
-                 r"idfcbank|indus|federal|rbl|barodampay|aubank|unionbank|cnrb|pnb)(?![\w.])", re.IGNORECASE)
+                 r"axisbank|kotak|freecharge|airtel|jio|ikwik|naviaxis|slc|fbl|kbl|indus|federal|rbl|cnrb|pnb|"
+                 r"sib|boi|ubi|uco|iob|idbi|kmbl|kvb|dcb|dbs|hsbc|citi|scb|fam|jupiteraxis|tapicici|zoicici|"
+                 r"rajgovhdfcbank|mahb|cbin|equitas|dlb|tjsb|timecosmos|pingpay|[a-z]*bank|[a-z]*pay|[a-z]*upi|"
+                 r"wa[a-z]+|yes[a-z]*|super[a-z]+)(?![\w.])", re.IGNORECASE)
 # 13-19 digit runs (optionally grouped): cards (Luhn) or 16-digit Aadhaar VIDs (Verhoeff / keyword)
 LONGNUM = re.compile(r"(?<![\d])\d(?:[ \-]?\d){12,18}(?![\d])")
 # Aadhaar grouped 4-4-4 with any space/hyphen/dot separators: always redacted (format is unambiguous)
-AADHAAR_GROUPED = re.compile(r"(?<![\d])(\d{4})[ \-.]{1,2}(\d{4})[ \-.]{1,2}(\d{4})(?![\d])")
+# (separators: any whitespace incl. NBSP, hyphen, en/em dash, dot, slash; up to 3 of them)
+AADHAAR_GROUPED = re.compile(r"(?<![\d])(\d{4})[\s\-.\/\u2010-\u2015]{1,3}(\d{4})[\s\-.\/\u2010-\u2015]{1,3}(\d{4})(?![\d])")
 # bare 12 digits: Aadhaar if Verhoeff-valid (first digit 2-9) or an Aadhaar keyword is nearby
 AADHAAR_BARE = re.compile(r"(?<![\d])\d{12}(?![\d])")
 AADHAAR_KW = re.compile(r"(aadh?aa?r|adhar|\buid\b|\bvid\b|आधार)", re.IGNORECASE)
 # PAN: 5 letters, 4 digits, 1 letter; any case, optional space/hyphen. (4th-char holder type is not required:
 # test values like ABCDE1234F must still be caught.)
-PAN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{5}[ \-]?\d{4}[ \-]?[A-Za-z](?![A-Za-z0-9])")
+PAN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{5}[ \-.]?\d{4}[ \-.]?[A-Za-z](?![A-Za-z0-9])")
 # Indian mobile: optional (+91)/91/0091/0 prefix, 10 digits starting 6-9, any space/hyphen/dot/bracket grouping
-PHONE = re.compile(r"(?<![\d+])(?:\(?(?:\+|00)?91\)?[\s\-.]?|0)?\(?[6-9](?:[\s\-.()]{0,2}\d){9}(?![\d])")
+# (separators include NBSP, slash and en/em dashes, up to 3 in a row: "98765 - 43210", "+91 - 98765...")
+PHONE = re.compile(r"(?<![\d+])(?:\(?(?:\+|00)?91\)?[\s\-.\u2010-\u2015]{0,3}|0)?\(?[6-9]"
+                   r"(?:[\s\-.()\/\u2010-\u2015]{0,3}\d){9}(?![\d])")
 _DW = {"zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
        "seven": "7", "eight": "8", "nine": "9", "shunya": "0", "ek": "1", "teen": "3", "char": "4", "chaar": "4",
        "paanch": "5", "panch": "5", "chhe": "6", "che": "6", "saat": "7", "aath": "8", "nau": "9",
        "शून्य": "0", "एक": "1", "दो": "2", "तीन": "3", "चार": "4", "पांच": "5", "पाँच": "5", "छह": "6", "छः": "6",
        "सात": "7", "आठ": "8", "नौ": "9"}
 _DWALT = "|".join(sorted(map(re.escape, _DW), key=len, reverse=True))
-SPELLED = re.compile(rf"(?<![^\W\d_])(?:(?:{_DWALT})[\s,\-]+){{9,11}}(?:{_DWALT})(?![^\W\d_])", re.IGNORECASE)
+# spoken numbers also say "double seven" / "triple nine"
+_REP = r"(?:(?:double|triple|dubble)[\s,\-]+)?"
+SPELLED = re.compile(rf"(?<![^\W\d_])(?:{_REP}(?:{_DWALT})[\s,\-]+){{5,11}}{_REP}(?:{_DWALT})(?![^\W\d_])", re.IGNORECASE)
 
 KINDS = ("PHONE", "EMAIL", "AADHAAR", "PAN", "UPI", "CARD")
 PLACEHOLDER = re.compile(r"<(PHONE|EMAIL|AADHAAR|PAN|UPI|CARD)_(\d+)>")
@@ -116,7 +125,16 @@ class Redactor:
             return m.group(0)
 
         text = LONGNUM.sub(_long, text)
-        text = AADHAAR_GROUPED.sub(lambda m: self._ph("AADHAAR", m.group(0)), text)
+        def _grouped(m):
+            # classic 4-4-4 with space/hyphen/dot: always Aadhaar. Looser separators (slash, dashes, wide gaps)
+            # also appear in invoice/date-like IDs, so those need the checksum or an Aadhaar keyword nearby
+            seps = re.sub(r"\d", "", m.group(0))
+            if re.fullmatch(r"[ \u00a0\-.]{2,4}", seps) and len(seps) <= 4 or verhoeff_ok("".join(m.groups())) or \
+                    AADHAAR_KW.search(text[max(0, m.start() - 40):m.start()]):
+                return self._ph("AADHAAR", m.group(0))
+            return m.group(0)
+
+        text = AADHAAR_GROUPED.sub(_grouped, text)
 
         def _bare(m):
             d = m.group(0)
@@ -129,7 +147,13 @@ class Redactor:
         text = PHONE.sub(lambda m: self._ph("PHONE", m.group(0)), text)
 
         def _spelled(m):
-            d = "".join(_DW[w.lower()] for w in re.findall(_DWALT, m.group(0), re.IGNORECASE))
+            d, rep = "", 1
+            for w in re.findall(rf"double|triple|dubble|{_DWALT}", m.group(0), re.IGNORECASE):
+                w = w.lower()
+                if w in ("double", "dubble", "triple"):
+                    rep = 3 if w == "triple" else 2
+                    continue
+                d, rep = d + _DW[w] * rep, 1
             ok = (len(d) == 10 and d[0] in "6789") or (len(d) == 12 and d.startswith("91") and d[2] in "6789")
             return self._ph("PHONE", m.group(0)) if ok else m.group(0)
 

@@ -64,10 +64,47 @@ _TEMPORAL = {"now", "today", "tonight", "currently", "current", "latest", "live"
 _HINGLISH = {"hai", "kya", "mera", "meri", "mujhe", "kaise", "kab", "kitna", "kitne", "chahiye", "karo", "karna",
              "nahi", "kyun", "kahan", "aap", "hum", "wala", "wali", "ho", "gaya", "gayi", "raha", "rahi"}
 _WS = re.compile(r"\s+")
+# calendar slots: two queries that differ only in the weekday or month never share an answer
+_CAL = {**{w: "mon" for w in ("mon", "monday", "somvar", "somwar")},
+        **{w: "tue" for w in ("tue", "tues", "tuesday", "mangalvar", "mangalwar")},
+        **{w: "wed" for w in ("wed", "weds", "wednesday", "budhvar", "budhwar")},
+        **{w: "thu" for w in ("thu", "thur", "thurs", "thursday", "guruvar", "guruwar", "brihaspativar")},
+        **{w: "fri" for w in ("fri", "friday", "shukravar", "shukrawar")},
+        **{w: "sat" for w in ("sat", "saturday", "shanivar", "shaniwar")},
+        **{w: "sun" for w in ("sun", "sunday", "ravivar", "raviwar", "itvaar", "itwar")},
+        **{w: w[:3] for w in ("january", "february", "april", "june", "july", "august", "september", "october",
+                              "november", "december")},
+        **{w: w for w in ("jan", "feb", "apr", "jun", "jul", "aug", "oct", "nov", "dec")}, "sept": "sep", "sep": "sep"}
+# "may" and "march" are also a verb; they count as months only next to a number ("25 May", "March 2026")
+_CAL_AMBIG = re.compile(r"(?:\d[\d,]*\s*(may|march|mar)\b)|(?:\b(may|march|mar)\s*\d)")
+# what is computed: "average delivery time" and "median delivery time" are different answers. Only unambiguous
+# words count ("mean" and "std" have everyday meanings; acronyms like AOV/ADT hide "average", so it is left out:
+# an average-vs-median swap still differs on "median")
+_AGG = {"median": "median", "percentile": "pct", "p50": "p50", "p90": "p90", "p95": "p95", "p99": "p99",
+        "variance": "var", "stddev": "std"}
 
 
 def normalise(text: str) -> str:
     return _WS.sub(" ", text.strip().lower())
+
+
+# literal spans: quoted strings and inline code are matched verbatim (case and spacing are part of the task:
+# "Reverse 'Hello World'" vs "Reverse 'hello world'"); an apostrophe inside a word (what's) is not a quote
+_LIT = re.compile(r'"([^"\n]{1,300})"|\u201c([^\u201d\n]{1,300})\u201d|\u2018([^\u2019\n]{1,300})\u2019|'
+                  r"(?<![A-Za-z0-9])'([^'\n]{1,300})'(?![A-Za-z0-9])|`([^`]{1,2000})`")
+
+
+def literal_spans(text: str) -> list[str]:
+    spans = [next(g for g in m.groups() if g is not None) for m in _LIT.finditer(text)]
+    if "```" in text or re.search(r"\n[ \t]+\S", text):
+        spans.append(text.strip())  # code / indented block: indentation and case carry meaning
+    return spans
+
+
+def exact_text(text: str) -> str:
+    """Key text for exact matching (L1 and single-flight): case/space-folded, plus literal spans verbatim."""
+    lits = literal_spans(text)
+    return normalise(text) if not lits else normalise(text) + "\x00" + "\x00".join(lits)
 
 
 def slot_signature(text: str) -> str:
@@ -76,11 +113,19 @@ def slot_signature(text: str) -> str:
     ids = sorted(i for i in _ID.findall(t) if not i.replace(",", "").replace(".", "").isdigit())
     toks = re.findall(r"[^\W_]+(?:'[a-z]+)?|%", t, re.UNICODE)
     words = set(toks)
-    nums = sorted(nums + [_NUMWORDS[w] for w in toks if w in _NUMWORDS])
     neg = sorted(words & _NEG) or any(w.endswith("n't") for w in words)
+    # possessives must not hide a slot word: "yesterday's", "cheapest's" -> "yesterday", "cheapest"
+    toks = [w[:-2] if w.endswith("'s") else w for w in toks]
+    words = set(toks)
+    nums = sorted(nums + [_NUMWORDS[w] for w in toks if w in _NUMWORDS])
     pol = sorted(words & _POLARITY)
     units = sorted(words & _UNITS)
-    return json.dumps([nums, ids, bool(neg), pol, units, script_tag(text)], separators=(",", ":"))
+    cal = sorted({_CAL[w] for w in words if w in _CAL} |
+                 {(m.group(1) or m.group(2))[:3] for m in _CAL_AMBIG.finditer(t)})
+    agg = sorted({_AGG[w] for w in words if w in _AGG})
+    lits = literal_spans(text)
+    lit = hashlib.sha256("\x00".join(lits).encode()).hexdigest()[:12] if lits else ""
+    return json.dumps([nums, ids, bool(neg), pol, units, script_tag(text), cal, agg, lit], separators=(",", ":"))
 
 
 def script_tag(text: str) -> str:
@@ -142,6 +187,20 @@ class SemanticCache:
     def __init__(self):
         self.ns: dict[str, Namespace] = {}
         self.stats = Stats()
+        self._swept = time.time()
+
+    def _sweep(self, now: float) -> None:
+        """Drop expired entries and empty namespaces (at most once a minute, O(entries))."""
+        if now - self._swept < 60:
+            return
+        self._swept = now
+        for k in list(self.ns):
+            n = self.ns[k]
+            if any(e.expires <= now for e in n.entries):
+                n.entries = [e for e in n.entries if e.expires > now]
+                n.exact = {e.key_exact: e for e in n.entries}
+            if not n.entries:
+                del self.ns[k]
 
     @staticmethod
     def eligible(body: dict, pii_found: bool, no_cache: bool) -> tuple[bool, str]:
@@ -188,7 +247,7 @@ class SemanticCache:
         ns = self.ns.get(ns_key)
         now = time.time()
         qn = normalise(query)
-        exact = hashlib.sha256(qn.encode()).hexdigest()
+        exact = hashlib.sha256(exact_text(query).encode()).hexdigest()
         if ns is None:
             self.stats.inc(team, "miss")
             return None, info
@@ -272,8 +331,9 @@ class SemanticCache:
     async def store(self, team: str, ns_key: str, query: str, response: dict, ttl_s: int, model: str) -> None:
         qn = normalise(query)
         sv = embed.static_embed_one(qn)  # ~0.1 ms; tier-2 vector is computed lazily on first near-hit
-        e = Entry(hashlib.sha256(qn.encode()).hexdigest(), slot_signature(query), sv, None, response,
+        e = Entry(hashlib.sha256(exact_text(query).encode()).hexdigest(), slot_signature(query), sv, None, response,
                   time.time() + ttl_s, model, text=qn, raw=query)
+        self._sweep(time.time())
         ns = self._ns(ns_key)
         ns.entries.append(e)
         ns.exact[e.key_exact] = e

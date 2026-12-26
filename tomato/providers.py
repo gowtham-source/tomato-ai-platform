@@ -256,7 +256,13 @@ async def complete(provider: str, upstream_model: str, body: dict, chaos: set, t
         raise UpstreamError(0, f"transport: {type(e).__name__}", provider)
     if r.status_code != 200:
         raise _err_from(provider, r.status_code, r.text, r.headers)
-    return r.json()
+    try:
+        data = r.json()
+    except ValueError:  # a 200 carrying an HTML edge/captive page: treat as a failed attempt and fail over
+        raise UpstreamError(502, "upstream returned a non-JSON 200 response", provider)
+    if not isinstance(data, dict) or not isinstance(data.get("choices"), list):
+        raise UpstreamError(502, "upstream returned a malformed completion", provider)
+    return data
 
 
 async def stream(provider: str, upstream_model: str, body: dict, chaos: set) -> AsyncIterator[dict]:
@@ -316,15 +322,37 @@ async def stream(provider: str, upstream_model: str, body: dict, chaos: set) -> 
         e = first["error"]
         raise UpstreamError(int(e.get("code") or 502) if str(e.get("code", "")).isdigit() else 502, str(e.get("message")), provider)
 
-    async def gen():
-        try:
-            yield first
-            while True:
-                ev = await _next_event()
-                if ev is None:
-                    break
-                yield ev
-        finally:
-            await resp.aclose()
+    return UpstreamStream(first, _next_event, resp)
 
-    return gen()
+
+class UpstreamStream:
+    """Async iterator over one opened upstream SSE stream. `aclose()` always closes the HTTP response,
+    even if iteration never started (an un-started async generator's `finally` never runs, which
+    leaked the losing connection of a hedge race)."""
+
+    def __init__(self, first: dict, next_event, resp):
+        self._first, self._next, self._resp, self._closed = first, next_event, resp, False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> dict:
+        if self._closed:
+            raise StopAsyncIteration
+        if self._first is not None:
+            ev, self._first = self._first, None
+            return ev
+        try:
+            ev = await self._next()
+        except BaseException:
+            await self.aclose()
+            raise
+        if ev is None:
+            await self.aclose()
+            raise StopAsyncIteration
+        return ev
+
+    async def aclose(self) -> None:
+        if not self._closed:
+            self._closed = True
+            await self._resp.aclose()

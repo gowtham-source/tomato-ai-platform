@@ -10,7 +10,8 @@ runs on top of it to prove it works.
 ![Gateway architecture](docs/architecture-gateway.svg)
 
 Diagrams, data model, CPU latency and trade-offs: **[ARCHITECTURE.md](ARCHITECTURE.md)**. The trained cache
-verifier (C3V) and the research audit: **[research/README.md](research/README.md)**.
+verifier (C3V) and the research audit: **[research/README.md](research/README.md)**. Every weak spot we found, how we
+traced it back and how it was fixed: **[docs/FINDINGS.md](docs/FINDINGS.md)**.
 
 ## Contents
 - [Quick start](#quick-start) · [Test logins](#test-logins) · [Feature status](#feature-status) · [Required contract & test hooks](#required-contract--test-hooks) · [Results](#results-measured)
@@ -28,8 +29,8 @@ open http://localhost:8080/admin                       # open by default (ADMIN_
 
 python -m agent.refund_agent --demo                    # reference agent, through the gateway only
 python -m agent.refund_agent "TMT-1002 was late, refund" --chaos vertex
-pytest -q tests/test_core.py                           # 40 offline unit tests
-python tests/e2e_live.py http://localhost:8080         # 33 live contract checks against real providers
+pytest -q tests/test_core.py                           # 79 offline unit tests
+python tests/e2e_live.py http://localhost:8080         # 37 live contract checks against real providers
 uvicorn tomato.mock_upstream:app --port 9900 --workers 4 &   # then:
 ENABLE_MOCK_PROVIDER=true ... python loadtest/load.py  # G2 load test (50 concurrent SSE streams)
 ```
@@ -68,10 +69,11 @@ No password is needed anywhere: the demo runs with `ADMIN_AUTH=false`.
 | G3 | Shadow traffic + comparison report | ✅ live |
 | Bonus | MCP server · A/B routing · Hindi PII | ✅ all three |
 | Extra | Hedged streams · single-flight for identical requests · output topic guard | ✅ live, each with a live check |
+| Hardening | Weak-spot audit: 23 confirmed findings (budget limiter, breaker probes, guardrail bypasses, PII formats, …), each traced to its root cause and fixed with a regression test | ✅ [docs/FINDINGS.md](docs/FINDINGS.md) |
 | Arch | Multiple services | 🟡 split roles and trace worker built; the demo runs one container + Redis |
 | Providers | ≥ 2 real providers | 🟡 Vertex Gemini + Vertex MaaS (Google, OpenAI, xAI models); native xAI and AI Studio adapters wait on credits |
 
-Verified on the live URL: 33/33 contract checks; 40/40 unit tests in CI on every push.
+Verified on the live URL: 37/37 contract checks; 79/79 unit tests in CI on every push.
 
 ## Required contract & test hooks
 
@@ -95,11 +97,12 @@ Errors are OpenAI-shaped: `401 invalid_api_key`, `429 rate_limit_exceeded` (with
 
 ## Results (measured)
 
-**Live contract suite** (`tests/e2e_live.py`, real Vertex providers, run against the public Render deployment): **33/33 pass**. It covers the provider hook, `GET /v1/models`,
+**Live contract suite** (`tests/e2e_live.py`, real Vertex providers, run against the public Render deployment): **37/37 pass**. It covers the provider hook, `GET /v1/models`,
 non-stream and stream, tool calls (stream and non-stream, via the OpenAI SDK), chaos on every provider × stream
 mode, chaos on an explicit model's provider, RPM 429, budget 429, semantic blocked topics, PII absent from traces,
 L1 exact hit, L2 semantic hit (MRL-verified), cross-team isolation, *no wrong answer* (Kerala ≠ Karnataka),
-JSON-schema output, a hedged stream under a brownout, single-flight, and the output topic guard.
+JSON-schema output, a hedged stream under a brownout, single-flight, the output topic guard, and the audit regressions
+(topic gate on system/tool turns, a forbidding system prompt still allowed, malformed bodies → 400, the budget clamp).
 
 **Tail latency, duplicate traffic, output safety** (live on Render, client-side, 5 runs each, streaming to `gemini-3.1-flash-lite`):
 

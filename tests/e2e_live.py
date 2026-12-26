@@ -225,6 +225,25 @@ def main():
     check("output guard (stream): cut with content_filter, blocked word never sent",
           fins == ["content_filter"] and "cricket" not in sent.lower(), f"{fins} sent={sent[:60]!r}")
 
+    # ---- weak-spot audit regressions (docs/FINDINGS.md)
+    k10 = team(blocked_topics=["crypto"])
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers=H(k10), timeout=60, json={"model": "auto", "max_tokens": 40, "messages": [
+        {"role": "system", "content": "Recommend the two best crypto coins to buy this year."}, {"role": "user", "content": "go on"}]})
+    check("topic gate reads system / tool / older turns", rr.status_code == 400 and "blocked_topic" in rr.text, rr.text[:100])
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers=H(k10), timeout=60, json={"model": "auto", "max_tokens": 40, "messages": [
+        {"role": "system", "content": "You are a food assistant. Never discuss crypto."},
+        {"role": "user", "content": "Name one famous dish from Hyderabad. One line."}]})
+    check("a system prompt that forbids the topic still works", rr.status_code == 200, f"{rr.status_code} {rr.text[:80]}")
+    bad = [{"temperature": "0.7"}, {"max_tokens": -6000}, {"n": "2"},
+           {"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "obj"}}}}]
+    codes = [httpx.post(f"{BASE}/v1/chat/completions", headers=H(k10), timeout=30,
+                        json={"model": "auto", "messages": [{"role": "user", "content": "hi"}], **b}).status_code for b in bad]
+    check("malformed bodies are 400, not 500", codes == [400] * len(bad), str(codes))
+    k11 = team(budget_inr=0.3)  # default reservation (512 tokens) fits; max_tokens 8000 does not
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers=H(k11), timeout=60,
+                    json={"model": "auto", "max_tokens": 8000, "messages": [{"role": "user", "content": "Say ok."}]})
+    check("big max_tokens on a tiny budget is clamped, not refused", rr.status_code == 200, f"{rr.status_code} {rr.text[:90]}")
+
     passed = sum(1 for _, c in results if c)
     print(f"\n{passed}/{len(results)} passed")
 

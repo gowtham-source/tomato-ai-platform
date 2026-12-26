@@ -49,6 +49,7 @@ class MemoryLimiter:
 
     async def admit(self, key: str, rpm: int, team: str, budget: int, token_budget: int,
                     est_micro: int, est_tokens: int, req_id: str) -> Admission:
+        est_micro, est_tokens = max(0, int(est_micro)), max(0, int(est_tokens))
         async with self.lock:
             now = time.monotonic()
             tokens, ts = self.buckets.get(key, (float(rpm), now))
@@ -67,6 +68,18 @@ class MemoryLimiter:
             self.buckets[key] = (tokens - 1.0, now)
             self.res[req_id] = (team, est_micro, est_tokens, now + RES_TTL)
             return Admission(True, remaining_rpm=int(tokens - 1), remaining_micro_inr=budget - spent - r_micro - est_micro)
+
+    async def extend(self, req_id: str, team: str, budget: int, want: int) -> int:
+        """Grow a live reservation by up to `want` uINR, as far as the budget allows. Returns the amount granted."""
+        async with self.lock:
+            r = self.res.get(req_id)
+            if r is None or want <= 0:
+                return 0
+            r_micro, _ = self._reserved(team)
+            g = max(0, min(int(want), budget - self.spent.get(team, 0) - r_micro))
+            if g:
+                self.res[req_id] = (r[0], r[1] + g, r[2], r[3])
+            return g
 
     async def settle(self, req_id: str, team: str, micro: int, tokens: int) -> None:
         async with self.lock:
@@ -93,9 +106,9 @@ local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now, 'LIMIT', 0, 20
 for _, rid in ipairs(expired) do
   local m = redis.call('HGET', KEYS[2], 'r:' .. rid)
   if m then
-    local mm, kk = string.match(m, '(%d+):(%d+)')
-    redis.call('HINCRBY', KEYS[2], 'reserved', -tonumber(mm))
-    redis.call('HINCRBY', KEYS[2], 'reserved_tokens', -tonumber(kk))
+    local mm, kk = string.match(m, '(-?%d+):(-?%d+)')
+    redis.call('HINCRBY', KEYS[2], 'reserved', -(tonumber(mm) or 0))
+    redis.call('HINCRBY', KEYS[2], 'reserved_tokens', -(tonumber(kk) or 0))
     redis.call('HDEL', KEYS[2], 'r:' .. rid)
   end
   redis.call('ZREM', KEYS[3], rid)
@@ -107,7 +120,7 @@ end
 local h = redis.call('HMGET', KEYS[2], 'spent', 'reserved', 'tokens_used', 'reserved_tokens')
 local spent = tonumber(h[1]) or 0; local reserved = tonumber(h[2]) or 0
 local tused = tonumber(h[3]) or 0; local rtok = tonumber(h[4]) or 0
-local est = tonumber(ARGV[4]); local estk = tonumber(ARGV[5])
+local est = math.max(0, tonumber(ARGV[4]) or 0); local estk = math.max(0, tonumber(ARGV[5]) or 0)
 if spent + reserved + est > tonumber(ARGV[2]) then
   redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now); redis.call('EXPIRE', KEYS[1], 120)
   return {0, 'budget_exceeded', 0, math.max(0, tonumber(ARGV[2]) - spent - reserved)}
@@ -127,9 +140,9 @@ SETTLE_LUA = """
 -- idempotent: a settle after the sweep (or a duplicate settle) never double-refunds
 local m = redis.call('HGET', KEYS[1], 'r:' .. ARGV[1])
 if m then
-  local mm, kk = string.match(m, '(%d+):(%d+)')
-  redis.call('HINCRBY', KEYS[1], 'reserved', -tonumber(mm))
-  redis.call('HINCRBY', KEYS[1], 'reserved_tokens', -tonumber(kk))
+  local mm, kk = string.match(m, '(-?%d+):(-?%d+)')
+  redis.call('HINCRBY', KEYS[1], 'reserved', -(tonumber(mm) or 0))
+  redis.call('HINCRBY', KEYS[1], 'reserved_tokens', -(tonumber(kk) or 0))
   redis.call('HDEL', KEYS[1], 'r:' .. ARGV[1])
   redis.call('ZREM', KEYS[2], ARGV[1])
 end
@@ -139,14 +152,37 @@ return 1
 """
 
 
+EXTEND_LUA = """
+-- KEYS[1]=budget hash; ARGV: req_id, budget, want. Grows a live reservation as far as the budget allows.
+local m = redis.call('HGET', KEYS[1], 'r:' .. ARGV[1])
+if not m then return 0 end
+local mm, kk = string.match(m, '(-?%d+):(-?%d+)')
+local h = redis.call('HMGET', KEYS[1], 'spent', 'reserved')
+local free = tonumber(ARGV[2]) - (tonumber(h[1]) or 0) - (tonumber(h[2]) or 0)
+local g = math.max(0, math.min(tonumber(ARGV[3]), free))
+if g > 0 then
+  redis.call('HINCRBY', KEYS[1], 'reserved', g)
+  redis.call('HSET', KEYS[1], 'r:' .. ARGV[1], ((tonumber(mm) or 0) + g) .. ':' .. (tonumber(kk) or 0))
+end
+return g
+"""
+
+
 class RedisLimiter:
     def __init__(self, url: str):
         import redis.asyncio as aioredis
         self.r = aioredis.from_url(url, decode_responses=True)
         self.admit_script = self.r.register_script(ADMIT_LUA)
         self.settle_script = self.r.register_script(SETTLE_LUA)
+        self.extend_script = self.r.register_script(EXTEND_LUA)
+
+    async def extend(self, req_id, team, budget, want) -> int:
+        if want <= 0:
+            return 0
+        return int(await self.extend_script(keys=[f"bud:{{{team}}}"], args=[req_id, int(budget), int(want)]))
 
     async def admit(self, key, rpm, team, budget, token_budget, est_micro, est_tokens, req_id) -> Admission:
+        est_micro, est_tokens = max(0, int(est_micro)), max(0, int(est_tokens))
         ok, reason, a, b = await self.admit_script(
             keys=[f"rl:{key}", f"bud:{{{team}}}", f"res:{{{team}}}"],
             args=[rpm, budget, token_budget, est_micro, est_tokens, req_id, RES_TTL])
@@ -167,7 +203,17 @@ class RedisLimiter:
 limiter = RedisLimiter(settings.redis_url) if (settings.redis_url and settings.limiter_backend == "redis") else MemoryLimiter()
 
 
-def estimate_micro_inr(price_in: float, price_out: float, tokens_in: int, max_out: int | None) -> int:
-    out_cap = min(max_out or 512, 512)
-    usd = (tokens_in * price_in + out_cap * price_out) / 1e6
-    return int(math.ceil(usd * settings.usd_inr * 1_000_000 * 1.10))
+RESERVE_DEFAULT_OUT = 512  # output tokens reserved when max_tokens is unset
+RESERVE_MAX_OUT = 2048  # an explicit max_tokens is reserved up to this (the budget clamp bounds the rest)
+
+
+def reserve_out_tokens(max_out: int | None) -> int:
+    return max(1, min(int(max_out), RESERVE_MAX_OUT)) if max_out else RESERVE_DEFAULT_OUT
+
+
+def estimate_micro_inr(price_in: float, price_out: float, tokens_in: int, max_out: int | None, n: int = 1) -> int:
+    """Reservation for one request: input plus the reserved output for each of its n choices. Never negative
+    (a negative reservation used to corrupt the Redis limiter's reserved balance)."""
+    out = reserve_out_tokens(max_out) * max(1, int(n or 1))
+    usd = (max(0, tokens_in) * price_in + out * price_out) / 1e6
+    return max(0, int(math.ceil(usd * settings.usd_inr * 1_000_000 * 1.10)))

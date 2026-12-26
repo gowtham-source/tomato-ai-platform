@@ -60,7 +60,7 @@ def create_team(name: str | None = None, rpm: int | None = None, budget_inr: flo
          " VALUES(?,?,?,?,?,?,?,?,?)",
          (tid, name or tid, rpm, budget, int(token_budget or 50_000_000), policy, jdump(blocked_topics or []),
           settings.cache_threshold, settings.cache_ttl_s))
-    key = create_key(tid, rpm)
+    key = create_key(tid)  # no per-key rpm: the key follows the team's rpm, so PATCH rpm takes effect
     return {"team_id": tid, "api_key": key}
 
 
@@ -87,6 +87,11 @@ def lookup_key(raw: str) -> KeyCfg | None:
         return hit[1]
     row = db.one("SELECT k.*, t.rpm AS team_rpm FROM api_keys k JOIN teams t ON t.id=k.team_id WHERE key_hash=? AND active=1", (h,))
     cfg = KeyCfg(h, row["prefix"], row["team_id"], row["rpm"] or row["team_rpm"]) if row else None
+    if len(_keys) >= 10_000:  # bounded: random invalid keys must not grow memory without limit
+        for k in [k for k, (ts, _) in _keys.items() if now - ts >= TTL]:
+            del _keys[k]
+        if len(_keys) >= 10_000:
+            _keys.clear()
     _keys[h] = (now, cfg)
     return cfg
 

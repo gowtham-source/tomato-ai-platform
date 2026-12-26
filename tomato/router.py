@@ -76,6 +76,7 @@ class Breaker:
         self.trips = 0
         self.probes_inflight = 0
         self.probe_successes = 0
+        self.probe_ts = 0.0
         self.last_failure = 0.0
         self.hard_disabled_until = 0.0  # credentials/billing failures
 
@@ -95,10 +96,24 @@ class Breaker:
             else:
                 return False
         if self.state == self.HALF_OPEN:
+            if self.probes_inflight >= 3 and now - self.probe_ts > 60:
+                self.probes_inflight = 0  # probes that never reported back (defence in depth): free the slots
             if self.probes_inflight >= 3:
                 return False
             self.probes_inflight += 1
+            self.probe_ts = now
         return True
+
+    def refuses(self) -> str | None:
+        """Non-mutating: why allow() would say no right now ('hard' = credentials/billing, 'open')."""
+        now = time.monotonic()
+        if now < self.hard_disabled_until:
+            return "hard"
+        if self.state == self.OPEN and now - self.opened_at < self.cooldown:
+            return "open"
+        if self.state == self.HALF_OPEN and self.probes_inflight >= 3 and now - self.probe_ts <= 60:
+            return "open"
+        return None
 
     def release_probe(self):
         if self.state == self.HALF_OPEN and self.probes_inflight > 0:
@@ -205,7 +220,7 @@ breakers: dict[str, Breaker] = {p: Breaker(p) for p in catalog.ALL_PROVIDERS}
 retry_budgets: dict[str, RetryBudget] = {p: RetryBudget() for p in catalog.ALL_PROVIDERS}
 hedge_budget = HedgeBudget()
 counters = {"hedge_fired": 0, "hedge_won": 0, "hedge_lost": 0, "hedge_failed": 0, "hedge_budget_denied": 0,
-            "coalesced": 0, "output_topic_blocked": 0}
+            "coalesced": 0, "output_topic_blocked": 0, "panic_dispatch": 0}
 
 
 def h(dep: Deployment, model: Model) -> DeployHealth:
@@ -316,6 +331,13 @@ def available_providers() -> list[str]:
 # ---------------------------------------------------------------- candidate selection
 def est_cost(model: Model, tokens_in: int, max_out: int) -> float:
     return model.price_in * tokens_in + model.price_out * max_out
+
+
+def panic(chain, chaos=()) -> bool:
+    """Every candidate's breaker refuses, and at least one only because it is open (not because its
+    credentials failed): try the open ones anyway rather than return a guaranteed 503."""
+    reasons = [breakers[d.provider].refuses() for _, d in chain if d.provider not in chaos]
+    return bool(reasons) and all(reasons) and "open" in reasons
 
 
 def candidates(requested: str, policy: str, tokens_in: int, max_out: int, needs_tools: bool,

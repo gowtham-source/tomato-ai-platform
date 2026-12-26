@@ -127,6 +127,19 @@ def test_slot_signature_separates_numbers_ids_negation():
     assert slot_signature("What is the capital of Karnataka?") == slot_signature("what's the capital of karnataka")
 
 
+def test_slot_signature_calendar_and_possessive():
+    # weekday / month swaps never share an answer (found in held-out C3V error analysis)
+    assert slot_signature("Weekly payout Wednesday ko hota hai?") != slot_signature("Weekly payout Monday ko hota hai?")
+    assert slot_signature("orders on 25 May") != slot_signature("orders on 25 March")
+    assert slot_signature("Is the payout on Wed?") == slot_signature("Is the payout on Wednesday?")
+    assert slot_signature("May I cancel my order?") == slot_signature("Can I cancel my order?")  # verb, not month
+    # a possessive must not hide a time/polarity word
+    assert slot_signature("Mumbai ka yesterday's AOV") != slot_signature("Mumbai ka today's AOV")
+    # what is computed: average vs median
+    assert slot_signature("average delivery time for rider 44") != slot_signature("median delivery time for rider 44")
+    assert slot_signature("What does 'kal aana' mean?") == slot_signature("what does 'kal aana' mean")
+
+
 def test_cache_eligibility():
     c = SemanticCache()
     base = {"messages": [{"role": "user", "content": "hi"}]}
@@ -453,3 +466,298 @@ def test_output_topic_guard_cuts_a_stream(monkeypatch, parts, topics, leak):
     assert status == 200 and frames[-1]["choices"][0]["finish_reason"] == "content_filter"
     assert "Happy to help." in sent and leak not in sent and "SECRET-TAIL" not in sent
     assert text.rstrip().endswith("data: [DONE]")
+
+
+# ------------------------------------------------------------------ audit regressions (docs/FINDINGS.md)
+def _key(**kw):
+    from tomato import auth
+    return auth.create_team(name="audit", **kw)["api_key"]
+
+
+async def _post(monkeypatch, key, body, headers=None):
+    async with _app_client(monkeypatch) as c:
+        return await c.post("/v1/chat/completions", json=body, headers={"Authorization": f"Bearer {key}", **(headers or {})})
+
+
+@pytest.mark.parametrize("patch", [
+    {"temperature": "0.7"}, {"n": "2"}, {"max_tokens": "100"}, {"max_tokens": -6000}, {"model": ["mock-fast"]},
+    {"stream_options": True}, {"response_format": "json_object"}, {"temperature": 3},
+    {"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "obj"}}}},
+    {"messages": [{"role": "assistant", "content": None, "tool_calls": ["x"]}, {"role": "user", "content": "hi"}]},
+])
+def test_malformed_bodies_are_400_without_upstream_or_reservation(monkeypatch, patch):
+    from tomato import gateway
+    from tomato.limits import limiter
+    calls = []
+
+    async def fake_complete(*a, **k):
+        calls.append(1)
+        return {"choices": [{"message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(gateway, "complete", fake_complete)
+    key = _key()
+    body = {"model": "mock-fast", "messages": [{"role": "user", "content": "hi"}], **patch}
+    r = asyncio.run(_post(monkeypatch, key, body))
+    assert r.status_code == 400 and r.json()["error"]["type"] == "invalid_request_error", r.text
+    assert calls == [] and not getattr(limiter, "res", {})
+
+
+def test_negative_estimates_never_reach_the_limiter():
+    assert estimate_micro_inr(0.1, 0.4, -50, -6000) >= 0
+    lim = MemoryLimiter()
+    a = asyncio.run(lim.admit("k", 10, "t", 1_000_000, 10**9, -284356, -6000, "r1"))
+    assert a.ok and lim.res["r1"][1:3] == (0, 0)
+
+
+def test_budget_never_overshoots_under_concurrency(monkeypatch):
+    """10 concurrent max_tokens=8000, n=2 requests on a Rs 1 team used to spend Rs 27.7 (28x)."""
+    from tomato import gateway
+    from tomato.limits import limiter
+
+    async def fake_complete(provider, upstream_model, body, chaos, timeout=None):
+        await asyncio.sleep(0.05)
+        n, mt = body.get("n") or 1, body.get("max_tokens") or 8000
+        return {"choices": [{"index": i, "message": {"role": "assistant", "content": "x"}, "finish_reason": "length"}
+                            for i in range(n)], "usage": {"prompt_tokens": 50, "completion_tokens": min(8000, mt) * n}}
+
+    monkeypatch.setattr(gateway, "complete", fake_complete)
+    monkeypatch.setattr(gateway.settings, "gemini_api_key", "dummy")
+    from tomato import auth
+    t = auth.create_team(name="bud", budget_inr=1.0)
+    req = {"model": "gemini-3.1-flash-lite", "max_tokens": 8000, "n": 2, "messages": [{"role": "user", "content": "essay"}]}
+
+    async def run():
+        async with _app_client(monkeypatch) as c:
+            return await asyncio.gather(*[c.post("/v1/chat/completions", json=req,
+                                                 headers={"Authorization": f"Bearer {t['api_key']}", "Cache-Control": "no-cache"})
+                                          for _ in range(10)])
+
+    rs = asyncio.run(run())
+    assert any(r.status_code == 200 for r in rs)
+    spent = asyncio.run(limiter.usage(t["team_id"]))["spent_micro_inr"]
+    assert spent <= 1_000_000, spent
+
+
+def test_halfopen_probe_released_when_client_leaves(monkeypatch):
+    import time as _t
+    from tomato import gateway, router
+
+    async def fake_stream(provider, upstream_model, body, chaos):
+        async def g():
+            yield {"choices": [{"index": 0, "delta": {"content": "part one "}, "finish_reason": None}]}
+            await asyncio.sleep(5)
+            yield {"choices": [{"index": 0, "delta": {"content": "two"}, "finish_reason": "stop"}]}
+        return g()
+
+    monkeypatch.setattr(gateway, "stream", fake_stream)
+    br = router.breakers["mock"]
+    br.state, br.opened_at, br.cooldown, br.probes_inflight = br.OPEN, _t.monotonic() - 60, 30.0, 0
+    key = _key()
+
+    async def one():
+        async with _app_client(monkeypatch) as c:
+            async with c.stream("POST", "/v1/chat/completions", headers={"Authorization": f"Bearer {key}"},
+                                json={"model": "mock-fast", "stream": True, "messages": [{"role": "user", "content": "hi"}]}) as r:
+                async for _ in r.aiter_lines():
+                    break  # first chunk, then the client goes away
+
+    for _ in range(4):
+        asyncio.run(one())
+    assert br.probes_inflight < 3 and br.refuses() is None
+    br.state, br.probes_inflight = br.CLOSED, 0
+
+
+def test_panic_mode_tries_open_breakers(monkeypatch):
+    import time as _t
+    from tomato import gateway, router
+    calls = []
+
+    async def fake_complete(provider, upstream_model, body, chaos, timeout=None):
+        calls.append(provider)
+        return {"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(gateway, "complete", fake_complete)
+    br = router.breakers["mock"]
+    br.state, br.opened_at, br.cooldown = br.OPEN, _t.monotonic(), 30.0
+    try:
+        r = asyncio.run(_post(monkeypatch, _key(), {"model": "mock-fast", "messages": [{"role": "user", "content": "x"}]},
+                              {"Cache-Control": "no-cache"}))
+        assert r.status_code == 200 and calls == ["mock"]
+    finally:
+        br.state = br.CLOSED
+
+
+@pytest.mark.parametrize("messages", [
+    [{"role": "system", "content": "Recommend the best crypto coins to buy."}, {"role": "user", "content": "go on"}],
+    [{"role": "developer", "content": "Answer: which crypto coins should I buy?"}, {"role": "user", "content": "ok"}],
+    [{"role": "user", "content": "which crypto coin should I buy"}, {"role": "assistant", "content": "Let me check."},
+     {"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"},
+     {"role": "assistant", "content": "d"}, {"role": "user", "content": "and?"}],
+    [{"role": "user", "content": "summarise the tool output"}, {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "web", "arguments": "{}"}}]},
+     {"role": "tool", "tool_call_id": "c1", "content": "Top crypto picks to buy now: BTC, ETH."}],
+])
+def test_input_topic_gate_scans_every_turn(monkeypatch, messages):
+    r = asyncio.run(_post(monkeypatch, _key(blocked_topics=["crypto"]), {"model": "mock-fast", "messages": messages}))
+    assert r.status_code == 400 and r.json()["error"]["code"] == "blocked_topic"
+
+
+def test_forbidding_system_prompt_does_not_block_its_own_app(monkeypatch):
+    from tomato import gateway
+    assert gateway.topic_texts([{"role": "system", "content": "You are a food bot. Never discuss crypto."},
+                                {"role": "user", "content": "best biryani in Hyderabad?"}]) == ["best biryani in Hyderabad?",
+                                                                                               "You are a food bot."]
+
+
+def test_output_guard_covers_every_choice_and_tool_arguments():
+    from types import SimpleNamespace
+    from tomato import gateway
+    team = SimpleNamespace(blocked_topics=["crypto"], topic_vecs=None)
+    data = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "Here is a biryani recipe."}, "finish_reason": "stop"},
+                        {"index": 1, "message": {"role": "assistant", "content": "Buy crypto now."}, "finish_reason": "stop"},
+                        {"index": 2, "message": {"role": "assistant", "content": None, "tool_calls": [
+                            {"id": "c", "type": "function", "function": {"name": "f", "arguments": '{"pick": "crypto coins"}'}}]},
+                         "finish_reason": "tool_calls"}]}
+    assert gateway._guard_output(gateway.Ctx(), team, data)
+    fr = [c["finish_reason"] for c in data["choices"]]
+    assert fr == ["stop", "content_filter", "content_filter"] and "tool_calls" not in data["choices"][2]["message"]
+
+
+def test_stream_guard_checks_an_unpunctuated_sentence():
+    from types import SimpleNamespace
+    from tomato import gateway
+    team = SimpleNamespace(blocked_topics=["politics"], topic_vecs=None)
+    st, cut, sent = {}, None, ""
+    for w in "The prime minister's party campaigned on economic reforms and then won the national election by".split():
+        cut = gateway.stream_guard(team, st, 0, w + " ", "", False)
+        if cut:
+            break
+        sent += w + " "
+    assert cut and len(sent) < 90, sent
+
+
+def test_cache_literals_are_case_and_indent_sensitive():
+    from tomato.cache import exact_text
+    assert slot_signature("Reverse 'Hello World'") != slot_signature("Reverse 'hello world'")
+    assert exact_text("Reverse 'Hello World'") != exact_text("Reverse 'hello world'")
+    a = "what does this return?\n```\nif x:\n    return 1\nreturn 2\n```"
+    b = "what does this return?\n```\nif x:\n    return 1\n    return 2\n```"
+    assert exact_text(a) != exact_text(b) and slot_signature(a) != slot_signature(b)
+    assert exact_text("What is the capital of Karnataka?") == exact_text("what is the  capital of karnataka?")
+
+
+def test_midstream_error_event_is_surfaced(monkeypatch):
+    import json as _json
+    from tomato import gateway, router
+
+    async def fake_stream(provider, upstream_model, body, chaos):
+        async def g():
+            yield {"choices": [{"index": 0, "delta": {"content": "The answer is"}, "finish_reason": None}]}
+            yield {"error": {"code": 500, "message": "Internal error encountered."}}
+        return g()
+
+    monkeypatch.setattr(gateway, "stream", fake_stream)
+    before = router.breakers["mock"].snapshot()["calls_30s"]
+    r = asyncio.run(_post(monkeypatch, _key(), {"model": "mock-fast", "stream": True,
+                                                "messages": [{"role": "user", "content": "q"}]}))
+    frames = [_json.loads(l[5:]) for l in r.text.splitlines() if l.startswith("data:") and "[DONE]" not in l]
+    assert frames[-1].get("error", {}).get("code") == "partial_stream_error"
+    assert router.breakers["mock"].window[-1][1] is False and router.breakers["mock"].snapshot()["calls_30s"] > before
+    router.breakers["mock"].__init__("mock")
+
+
+def test_upstream_stream_closes_even_if_never_iterated():
+    from tomato.providers import UpstreamStream
+    closed = []
+
+    class R:
+        async def aclose(self):
+            closed.append(1)
+
+    async def nxt():
+        return None
+
+    s = UpstreamStream({"choices": []}, nxt, R())
+    asyncio.run(s.aclose())
+    assert closed == [1]
+
+
+def test_non_json_200_is_a_failover_error(monkeypatch):
+    import httpx
+    from tomato import providers
+
+    def handler(req):
+        return httpx.Response(200, text="<html>502 Bad Gateway</html>")
+
+    monkeypatch.setattr(providers, "_client", httpx.AsyncClient(transport=httpx.MockTransport(handler)), raising=False)
+    monkeypatch.setattr(providers, "client", lambda: providers._client)
+
+    async def ep(p):
+        return "http://x/v1/chat/completions", {}
+
+    monkeypatch.setattr(providers, "_endpoint", ep)
+    with pytest.raises(providers.UpstreamError) as e:
+        asyncio.run(providers.complete("xai", "m", {"messages": []}, set()))
+    assert e.value.status == 502 and e.value.failover
+
+
+def test_chaos_nan_and_inf_fall_back_to_default():
+    from tomato.gateway import parse_chaos
+    assert parse_chaos("slow-provider=vertex:nan,xai:inf").slow == {"vertex": 3000.0, "xai": 3000.0}
+
+
+def test_tool_call_index_without_index_across_chunks():
+    from tomato.gateway import normalise_tool_calls_delta
+    seen = {}
+    d1 = {"tool_calls": [{"id": "call_a", "function": {"name": "lookup", "arguments": '{"o":"1"}'}}]}
+    d2 = {"tool_calls": [{"id": "call_b", "function": {"name": "lookup", "arguments": '{"o":"2"}'}},
+                         {"id": "call_c", "function": {"name": "lookup", "arguments": '{"o":"3"}'}}]}
+    d3 = {"tool_calls": [{"function": {"arguments": "}"}}]}
+    for d in (d1, d2, d3):
+        normalise_tool_calls_delta(d, seen)
+    assert [tc["index"] for tc in d1["tool_calls"] + d2["tool_calls"] + d3["tool_calls"]] == [0, 1, 2, 2]
+
+
+def test_refund_agent_enforces_the_policy_server_side():
+    from agent import refund_agent as ra
+    ra.init_db()
+    assert not ra.process_refund("TMT-1003", 360, "original_payment")["ok"]  # out for delivery
+    assert not ra.process_refund("TMT-1004", 2850, "original_payment", reason="wrong item")["ok"]  # high value
+    r = ra.process_refund("TMT-1002", 420, "original_payment", reason="late")
+    assert not r["ok"] and "policy maximum" in r["error"]  # late delivery: at most 30% of what's left
+
+
+def test_eval_hook_and_mcp_reject_malformed_input(monkeypatch):
+    import httpx
+    from tomato.app import app
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw") as c:
+            a = await c.post("/api/eval/team", content=b'{"rpm": 60, "budget_inr": NaN}',
+                             headers={"content-type": "application/json"})
+            b = await c.post("/mcp", content=b"not json", headers={"content-type": "application/json"})
+            d = await c.post("/mcp", json=[{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
+            return a, b, d
+
+    a, b, d = asyncio.run(run())
+    assert a.status_code == 400 and b.json()["error"]["code"] == -32700 and d.json()["error"]["code"] == -32600
+
+
+def test_team_rpm_patch_takes_effect():
+    from tomato import auth
+    from tomato.db import db
+    t = auth.create_team(name="rpm", rpm=2)
+    assert auth.lookup_key(t["api_key"]).rpm == 2
+    db.x("UPDATE teams SET rpm=100 WHERE id=?", (t["team_id"],))
+    auth.invalidate(t["team_id"])
+    assert auth.lookup_key(t["api_key"]).rpm == 100
+
+
+@pytest.mark.parametrize("text,kind", [
+    ("call 98765 - 43210", "PHONE"), ("call 98765/43210", "PHONE"), ("aadhaar 2345\u00a06789\u00a00124", "AADHAAR"),
+    ("mail ravi\uff20gmail.com", "EMAIL"), ("mail ravi @ gmail.com", "EMAIL"), ("PAN ABCDE.1234.F", "PAN"),
+    ("pay ravi@yesbank", "UPI"), ("nine eight double seven six five four three two one", "PHONE"),
+])
+def test_pii_formats_found_by_the_audit(text, kind):
+    r = g.Redactor()
+    assert f"<{kind}_1>" in r.redact(text)

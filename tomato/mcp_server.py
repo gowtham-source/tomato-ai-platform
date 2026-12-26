@@ -87,8 +87,16 @@ async def mcp(request: Request):
     authz = request.headers.get("authorization", "")
     if settings.admin_auth and authz != f"Bearer {settings.admin_token}":
         return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "unauthorized"}}, status_code=401)
-    msg = await request.json()
+    try:
+        msg = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+    if not isinstance(msg, dict):  # JSON-RPC batches are not supported by this server
+        return JSONResponse({"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32600, "message": "invalid request: expected a JSON-RPC object"}})
     mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if not isinstance(params, dict):
+        return JSONResponse({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "params must be an object"}})
 
     def ok(result):
         return JSONResponse({"jsonrpc": "2.0", "id": mid, "result": result})
@@ -102,7 +110,10 @@ async def mcp(request: Request):
         return ok({"tools": TOOLS})
     if method == "tools/call":
         try:
-            res = call_tool(params.get("name"), params.get("arguments") or {})
+            args = params.get("arguments") or {}
+            if not isinstance(args, dict):
+                raise ValueError("arguments must be an object")
+            res = call_tool(params.get("name"), args)
             return ok({"content": [{"type": "text", "text": json.dumps(res, default=str, indent=1)}], "structuredContent": {"result": res}})
         except Exception as e:
             return ok({"content": [{"type": "text", "text": f"error: {e}"}], "isError": True})

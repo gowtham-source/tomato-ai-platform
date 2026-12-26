@@ -1,5 +1,6 @@
 """Control plane API: teams, keys, budgets, policies, prompt registry, evals, dashboard, test hooks."""
 import json
+import math
 import time
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -43,14 +44,19 @@ async def eval_team(request: Request):
         return _oai_error(400, "blocked_topics must be a list of strings.", "invalid_request")
     topics = [str(t).strip() for t in (topics or []) if str(t).strip()]
     try:
-        rpm = None if body.get("rpm") is None else int(float(body["rpm"]))
+        rpm_f = None if body.get("rpm") is None else float(body["rpm"])
         budget = None if body.get("budget_inr") is None else float(body["budget_inr"])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return _oai_error(400, "rpm and budget_inr must be numbers.", "invalid_request")
-    if (rpm is not None and rpm < 0) or (budget is not None and budget < 0):
-        return _oai_error(400, "rpm and budget_inr must be >= 0.", "invalid_request")
-    out = auth.create_team(name=body.get("name"), rpm=rpm, budget_inr=budget,
-                           blocked_topics=topics, policy=body.get("policy") or "cheapest")
+    if any(x is not None and (isinstance(body.get(k), bool) or not math.isfinite(x))
+           for k, x in (("rpm", rpm_f), ("budget_inr", budget))):
+        return _oai_error(400, "rpm and budget_inr must be finite numbers.", "invalid_request")
+    if (rpm_f is not None and not 0 <= rpm_f <= 1_000_000) or (budget is not None and not 0 <= budget <= 1e9):
+        return _oai_error(400, "rpm must be 0..1000000 and budget_inr 0..1e9.", "invalid_request")
+    rpm = None if rpm_f is None else int(rpm_f)
+    name = body.get("name") if isinstance(body.get("name"), str) else None
+    policy = body.get("policy") if isinstance(body.get("policy"), str) and body.get("policy") else "cheapest"
+    out = auth.create_team(name=name, rpm=rpm, budget_inr=budget, blocked_topics=topics, policy=policy)
     return {"api_key": out["api_key"], "team_id": out["team_id"]}
 
 
@@ -112,10 +118,19 @@ TEAM_FIELDS = {"name", "rpm", "policy", "blocked_topics", "cache_enabled", "cach
 @api.patch("/api/teams/{team_id}", dependencies=[Depends(admin)])
 async def update_team(team_id: str, body: dict):
     sets, args = [], []
+    old = db.one("SELECT rpm FROM teams WHERE id=?", (team_id,))
+    if old is None:
+        raise HTTPException(404, "team not found")
     for k, v in body.items():
         if k == "budget_inr":
+            try:
+                b = float(v)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "budget_inr must be a number")
+            if not math.isfinite(b) or b < 0:
+                raise HTTPException(400, "budget_inr must be a finite number >= 0")
             sets.append("budget_micro_inr=?")
-            args.append(int(round(float(v) * 1_000_000)))
+            args.append(int(round(b * 1_000_000)))
         elif k in TEAM_FIELDS:
             if k in ("blocked_topics", "ab_split") or (k == "policy" and isinstance(v, dict)):
                 v = jdump(v) if v is not None else None
@@ -124,6 +139,8 @@ async def update_team(team_id: str, body: dict):
     if not sets:
         raise HTTPException(400, "nothing to update")
     db.x(f"UPDATE teams SET {','.join(sets)} WHERE id=?", (*args, team_id))
+    if "rpm" in body:  # keys that inherited the old team rpm follow the new one (explicit per-key rpms stay)
+        db.x("UPDATE api_keys SET rpm=NULL WHERE team_id=? AND rpm=?", (team_id, old["rpm"]))
     auth.invalidate(team_id)
     return db.one("SELECT * FROM teams WHERE id=?", (team_id,))
 
