@@ -730,6 +730,9 @@ def test_refund_agent_enforces_the_policy_server_side():
 def test_eval_hook_and_mcp_reject_malformed_input(monkeypatch):
     import httpx
     from tomato.app import app
+    from tomato.config import settings
+    monkeypatch.setattr(settings, "enable_eval_hooks", True)
+    monkeypatch.setattr(settings, "admin_auth", False)
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw") as c:
