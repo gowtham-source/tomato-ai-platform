@@ -28,8 +28,8 @@ open http://localhost:8080/admin                       # open by default (ADMIN_
 
 python -m agent.refund_agent --demo                    # reference agent, through the gateway only
 python -m agent.refund_agent "TMT-1002 was late, refund" --chaos vertex
-pytest -q tests/test_core.py                           # 31 offline unit tests
-python tests/e2e_live.py http://localhost:8080         # 29 live contract checks against real providers
+pytest -q tests/test_core.py                           # 40 offline unit tests
+python tests/e2e_live.py http://localhost:8080         # 33 live contract checks against real providers
 uvicorn tomato.mock_upstream:app --port 9900 --workers 4 &   # then:
 ENABLE_MOCK_PROVIDER=true ... python loadtest/load.py  # G2 load test (50 concurrent SSE streams)
 ```
@@ -67,10 +67,11 @@ No password is needed anywhere: the demo runs with `ADMIN_AUTH=false`.
 | G2 | 50 concurrent streams, overhead p95 < 50 ms | ✅ 4.0 ms (Linux) |
 | G3 | Shadow traffic + comparison report | ✅ live |
 | Bonus | MCP server · A/B routing · Hindi PII | ✅ all three |
+| Extra | Hedged streams · single-flight for identical requests · output topic guard | ✅ live, each with a live check |
 | Arch | Multiple services | 🟡 split roles and trace worker built; the demo runs one container + Redis |
 | Providers | ≥ 2 real providers | 🟡 Vertex Gemini + Vertex MaaS (Google, OpenAI, xAI models); native xAI and AI Studio adapters wait on credits |
 
-Verified on the live URL: 29/29 contract checks; 31/31 unit tests in CI on every push.
+Verified on the live URL: 33/33 contract checks; 40/40 unit tests in CI on every push.
 
 ## Required contract & test hooks
 
@@ -78,26 +79,40 @@ Verified on the live URL: 29/29 contract checks; 31/31 unit tests in CI on every
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-compatible: `stream: true` (SSE, `stream_options.include_usage`), `tools` / `tool_choice`, streamed tool-call deltas, `response_format` (json_schema). Bearer key. |
 | `GET /v1/models` | OpenAI-shaped model list: `auto` plus every model with at least one live provider. |
-| `X-Tomato-Chaos: fail-provider=<name>` | Before any socket opens, the gateway raises a synthetic retryable 503 for that provider, so the real failover chain runs. Chaos failures **never** touch the shared circuit breaker, and chaos requests skip the semantic cache, so failover really runs. |
+| `X-Tomato-Chaos: fail-provider=<name>` | Before any socket opens, the gateway raises a synthetic retryable 503 for that provider, so the real failover chain runs. Chaos failures **never** touch the shared circuit breaker, and chaos requests skip the semantic cache, so failover really runs. Extension: `slow-provider=<name>:<ms>` delays that provider's first byte (a brownout), which is what hedged streams are for. |
 | `POST /api/eval/team` `{rpm, budget_inr, blocked_topics}` | Creates a team plus one key and returns `{"api_key"}` (and `team_id`). Requires `ENABLE_EVAL_HOOKS=true`. |
 | `GET /api/eval/providers` | `{"providers": [...]}`: configured providers that passed the startup probe (exactly what the chaos header accepts). |
 | `"model": "auto"` (or any unknown name) | Routed by the team's policy: `cheapest`, `fastest` or `best_quality`, optionally per route (`X-Tomato-Route`). |
 
 Extra headers: `X-Tomato-Prompt: slug[:alias|version]`, `X-Tomato-Prompt-Vars` (JSON), `X-Tomato-Route`,
 `X-Tomato-Route-Policy`, `X-Tomato-Trace-Id` (parent, which links an agent's calls into one tree),
-`X-Tomato-Session-Id` (A/B stickiness) and `Cache-Control: no-cache`. Responses carry `X-Tomato-Provider`,
-`X-Tomato-Model`, `X-Tomato-Cache`, `X-Tomato-Fallback`, `X-Tomato-Cost-Micro-INR`, `X-Tomato-Overhead-Ms` and `X-Tomato-Trace-Id`.
+`X-Tomato-Session-Id` (A/B stickiness), `X-Tomato-Hedge: off` and `Cache-Control: no-cache`. Responses carry `X-Tomato-Provider`,
+`X-Tomato-Model`, `X-Tomato-Cache` (+ `X-Tomato-Cache-Layer`, incl. `coalesced`), `X-Tomato-Fallback`, `X-Tomato-Hedge` (streams: `won` / `lost` / `failed`),
+`X-Tomato-Guardrail`, `X-Tomato-Cost-Micro-INR`, `X-Tomato-Overhead-Ms` and `X-Tomato-Trace-Id`.
 
 Errors are OpenAI-shaped: `401 invalid_api_key`, `429 rate_limit_exceeded` (with `Retry-After`),
 `429 budget_exceeded` / `token_budget_exceeded`, `400 blocked_topic`, `503 upstream_unavailable`.
 
 ## Results (measured)
 
-**Live contract suite** (`tests/e2e_live.py`, real Vertex providers, run against the public Render deployment): **29/29 pass**. It covers the provider hook, `GET /v1/models`,
+**Live contract suite** (`tests/e2e_live.py`, real Vertex providers, run against the public Render deployment): **33/33 pass**. It covers the provider hook, `GET /v1/models`,
 non-stream and stream, tool calls (stream and non-stream, via the OpenAI SDK), chaos on every provider × stream
 mode, chaos on an explicit model's provider, RPM 429, budget 429, semantic blocked topics, PII absent from traces,
-L1 exact hit, L2 semantic hit (MRL-verified), cross-team isolation, *no wrong answer* (Kerala ≠ Karnataka), and
-JSON-schema output.
+L1 exact hit, L2 semantic hit (MRL-verified), cross-team isolation, *no wrong answer* (Kerala ≠ Karnataka),
+JSON-schema output, a hedged stream under a brownout, single-flight, and the output topic guard.
+
+**Tail latency, duplicate traffic, output safety** (live on Render, client-side, 5 runs each, streaming to `gemini-3.1-flash-lite`):
+
+| | first token, median (range) | served by |
+|---|---|---|
+| normal | 1.10 s (0.94–1.36) | vertex, no hedge fired |
+| Vertex slowed 5 s (`slow-provider=vertex:5000`), hedging **on** | **1.98 s** (1.92–2.87) | vertex-maas: the hedge won 5/5 |
+| same brownout, hedging off (`X-Tomato-Hedge: off`) | 6.25 s (6.03–7.37) | vertex |
+
+Five identical concurrent requests make **one** upstream call; the other four come back as hits
+(`X-Tomato-Cache-Layer: coalesced`, ₹0). With `cricket` blocked, *"Which outdoor team sport did England invent…"*
+passes the input gate, but the reply is withheld (`finish_reason: content_filter`); streamed, the client receives
+"England invented the sport of" and then `content_filter`: the blocked word never leaves the gateway.
 
 **Load test (G2)**: 50 concurrent SSE streams, 500 requests, deterministic mock upstream (150 ms TTFT, 20 chunks),
 with every guardrail, limit and cache lookup active and unique prompts so the cache can't short-circuit:
@@ -151,6 +166,13 @@ by `tool_call.id` (bounded LRU) and re-injects them upstream, so unmodified Open
 - **Streaming failover**: HTTP 200 is only committed once the upstream yields its first real chunk, so any pre-first-byte
   failure (including chaos) fails over invisibly. A mid-stream failure emits a terminal SSE error frame and bills the
   tokens already streamed.
+- **Hedged streams**: each deployment keeps its last 64 stream TTFTs. If the primary has no first token by about
+  its own p95 (at most 3× its median, clamped to 0.8–4 s; 2× the model's prior until 8 samples exist), one backup on a
+  *different provider* (breaker closed, no 429 cooldown, best Peak-EWMA among the next few candidates) races it. The
+  first token wins. The loser is cancelled and its connection freed; the team is billed only for the winner, and the
+  loser's estimated input cost still counts against the Vertex spend cap. A hedge budget caps extra calls at 10% of
+  streams (floor 6 a minute). Brownouts return slow 200s and never trip a breaker, so this is what bounds them.
+  Non-stream calls are not hedged (a second full generation costs too much); they get the 25 s per-attempt cap.
 - **Reasoning-effort governor**: thinking models (Gemini 3.x Flash/Pro, Gemini 2.5 Flash, gpt-oss) default to
   `reasoning_effort=low` unless the caller sets it (`DEFAULT_REASONING_EFFORT`). Measured on the agent's tool-calling
   turns: gemini-3.8-flash went from 3.5 s average (up to 7.8 s, TTFT 3.4 s) to ~1.9 s per call, still choosing the right tool.
@@ -170,6 +192,10 @@ Redis, so it survives PaaS restarts. Once it's reached, Vertex is removed from r
 **M4 Semantic cache** (`tomato/cache.py`): see [How the cache avoids wrong answers](#3-how-do-you-stop-the-cache-from-serving-a-wrong-answer).
 Hit-rate metrics per team (`/api/cache/stats`, `/metrics`, dashboard): lookups, L1 and L2 hits, slot-guard blocks,
 verify rejects. Each team's similarity threshold and TTL are configurable in the admin UI.
+**Single-flight**: a request identical to one still upstream (same namespace and normalised last turn, exactly what
+an L1 hit would match a moment later) waits for that answer instead of paying again; it comes back as a hit
+(`X-Tomato-Cache-Layer: coalesced`, ₹0). If the first copy fails, the waiters dispatch on their own. Streams are
+not coalesced, because a follower would wait for the whole answer instead of its first token.
 
 **M5 Guardrails** (`tomato/guardrails.py`): **reversible** PII tokenisation. Phone (+91/0 prefixes, grouped),
 email, **Aadhaar validated by the Verhoeff checksum** (so order IDs aren't false positives), and PAN with the
@@ -180,7 +206,13 @@ real values in tool calls while the LLM never sees them. **Blocked topics** use 
 cosine (sentence-level, calibrated threshold 0.42: on-topic 0.46–0.55, off-topic ≈ −0.05). It costs microseconds,
 with no LLM judge on the hot path. **JSON schema**: validated against `jsonschema` Draft 2020-12, with **exactly one
 repair retry** that feeds the exact violation paths back. Token usage from both turns is billed. A streamed
-json_schema request is buffered, validated, then replayed as SSE.
+json_schema request is buffered, validated, then replayed as SSE. **Output topic guard**: replies are checked
+against the team's blocked topics too, so a question that slips past the input gate can't get the topic out. A
+non-stream reply is withheld (`finish_reason: content_filter`, `X-Tomato-Guardrail: output_blocked_topic`). A stream
+is checked before each chunk is sent: keywords on every chunk (~0.1 ms), static cosine on each finished sentence
+(threshold 0.45: on-topic replies score 0.49–0.66, ordinary ones ≤ 0.21; ~0.3 ms). On a hit the stream ends with
+`content_filter`, so a blocked word never reaches the client; a purely semantic match can let the start of one
+sentence through. The withheld text stays in the (redacted) trace for audit.
 
 **M6 Prompt registry & evals** (`tomato/prompts.py`, `tomato/evals.py`): immutable versions with `{{variables}}`,
 plus mutable aliases (`production`, `staging`, …). **Promotion is a single alias update plus cache invalidation, with
@@ -241,8 +273,7 @@ result (no certified local accept at ε ≤ 10%): [research/README.md](research/
 7. **Reversible PII tokenisation**, which gives privacy without breaking agents that need the real values in tool arguments.
 
 Designed but not yet built (written up in the design notes): conformal per-team cache thresholds driven by async
-LLM-judge audits (P(wrong hit) ≤ ε), a learned `auto` router trained on eval and shadow labels, hedged requests for
-`fastest`, a local last-resort model (Qwen3-0.6B via llama.cpp) for "all breakers open", and replica budget leasing.
+LLM-judge audits (P(wrong hit) ≤ ε), a learned `auto` router trained on eval and shadow labels, a local last-resort model (Qwen3-0.6B via llama.cpp) for "all breakers open", and replica budget leasing.
 
 ## Walkthrough answers
 

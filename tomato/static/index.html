@@ -119,10 +119,10 @@
       <div class="st hot"><b>PII redact</b><i>reversible tokens</i></div><span class="arr">→</span>
       <div class="st hot"><b>Topic gate</b><i>keyword + static cosine</i></div><span class="arr">→</span>
       <div class="st hot"><b>Admission</b><i>RPM + ₹ reserve</i></div><span class="arr">→</span>
-      <div class="st hot"><b>Semantic cache</b><i>L1 → slot → L2 → MRL</i></div><span class="arr">→</span>
+      <div class="st hot"><b>Semantic cache</b><i>L1 → slot → L2 → MRL · single-flight</i></div><span class="arr">→</span>
       <div class="st hot"><b>Route chain</b><i>policy + Peak-EWMA</i></div><span class="arr">→</span>
-      <div class="st hot"><b>Upstream</b><i>retry · failover · breaker</i></div><span class="arr">→</span>
-      <div class="st hot"><b>SSE relay</b><i>PII restored, schema repair</i></div>
+      <div class="st hot"><b>Upstream</b><i>retry · failover · breaker · hedge</i></div><span class="arr">→</span>
+      <div class="st hot"><b>SSE relay</b><i>PII restored, schema repair, topic check</i></div>
     </div>
     <div class="mut" style="font-size:13px;margin:6px 0 4px">── end of hot path: the last SSE byte is written ──</div>
     <div class="pipe">
@@ -140,7 +140,7 @@
     <div class="card"><h3>Reference app</h3><p>A refund-resolution agent: the unmodified OpenAI SDK pointed at the gateway, with 4 tools over a mock orders DB. Its traces are grouped per conversation.</p></div>
     <div class="card"><h3>Providers</h3><p><b>Vertex AI</b> (Gemini 3.x / 2.5), <b>Vertex MaaS</b> (OpenAI gpt-oss-120b, Gemma 4, xAI Grok 4.20), <b>xAI API</b> (Grok) and <b>Google AI Studio</b>. Providers with billing failures are auto-disabled and re-probed every 5 minutes.</p></div>
     <div class="card"><h3>Stack</h3><p>Python · FastAPI · httpx (async, pooled) · SQLite WAL · Redis (Lua limiter, Streams, spend cap) · model2vec static embeddings · Vertex gemini-embedding-001 (MRL 768) · Docker on Render.</p></div>
-    <div class="card"><h3>Contract</h3><p><code>POST /v1/chat/completions</code> (stream + tools), <code>X-Tomato-Chaos: fail-provider=&lt;name&gt;</code>, <code>POST /api/eval/team</code>, <code>GET /api/eval/providers</code>, unknown model or <code>"auto"</code> → team policy.</p></div>
+    <div class="card"><h3>Contract</h3><p><code>POST /v1/chat/completions</code> (stream + tools), <code>X-Tomato-Chaos: fail-provider=&lt;name&gt;</code> (plus <code>slow-provider=&lt;name&gt;:&lt;ms&gt;</code>), <code>POST /api/eval/team</code>, <code>GET /api/eval/providers</code>, unknown model or <code>"auto"</code> → team policy.</p></div>
   </div>
 </section>
 
@@ -170,10 +170,10 @@
   <table>
     <tr><th style="width:56px">ID</th><th style="width:22%">Requirement</th><th>How it's met</th><th style="width:120px">Status</th></tr>
     <tr><td><b>M1</b></td><td>Gateway: SSE + tools across ≥ 2 providers, per-team keys</td><td>OpenAI shape; streamed tool-call deltas normalised; Gemini 3 thought signatures stored and re-injected so stock SDK agents work; SHA-256 hashed keys <code>tmt_…</code></td><td><span class="pill ok">done · live</span></td></tr>
-    <tr><td><b>M2</b></td><td>Policies, fallback on 429/5xx/timeout, retries, backoff, breaker, chaos</td><td>cheapest / fastest / best_quality plus per-route JSON policies; full-jitter retry, retry budget, CLOSED/OPEN/HALF_OPEN breaker; failover before the first byte; chaos never trips the shared breaker</td><td><span class="pill ok">done · live</span></td></tr>
+    <tr><td><b>M2</b></td><td>Policies, fallback on 429/5xx/timeout, retries, backoff, breaker, chaos</td><td>cheapest / fastest / best_quality plus per-route JSON policies; full-jitter retry, retry budget, CLOSED/OPEN/HALF_OPEN breaker; failover before the first byte; hedged streams against brownouts; chaos never trips the shared breaker</td><td><span class="pill ok">done · live</span></td></tr>
     <tr><td><b>M3</b></td><td>Token + ₹ budgets, per-key RPM, clear 429s, accurate usage</td><td>Atomic admit → reserve → settle from provider <code>usage</code>, in micro-INR; in-memory and Redis Lua backends; descriptive 429 bodies with retry hints</td><td><span class="pill ok">done · live</span></td></tr>
-    <tr><td><b>M4</b></td><td>Embedding cache, threshold + TTL, per-team isolation, hit-rate metric</td><td>Two-tier cascade (static model2vec → lazy MRL Gemini embedding), context-anchored namespaces, slot-signature guard; per-team threshold/TTL; hit rate in the dashboard and <code>/metrics</code></td><td><span class="pill ok">done · live</span></td></tr>
-    <tr><td><b>M5</b></td><td>PII redaction, blocked topics, JSON schema + one repair</td><td>Reversible tokens (phone, email, Aadhaar+Verhoeff, PAN); semantic topic gate; jsonschema validation with exactly one repair retry</td><td><span class="pill ok">done · live</span></td></tr>
+    <tr><td><b>M4</b></td><td>Embedding cache, threshold + TTL, per-team isolation, hit-rate metric</td><td>Two-tier cascade (static model2vec → lazy MRL Gemini embedding), context-anchored namespaces, slot-signature guard, C3V veto, single-flight for identical in-flight requests; per-team threshold/TTL; hit rate in the dashboard and <code>/metrics</code></td><td><span class="pill ok">done · live</span></td></tr>
+    <tr><td><b>M5</b></td><td>PII redaction, blocked topics, JSON schema + one repair</td><td>Reversible tokens (phone, email, Aadhaar+Verhoeff, PAN); semantic topic gate on input <em>and</em> output (streams cut with <code>content_filter</code>); jsonschema validation with exactly one repair retry</td><td><span class="pill ok">done · live</span></td></tr>
     <tr><td><b>M6</b></td><td>Versioned prompts, datasets, v1 vs v2 × 2 models, zero-deploy promotion</td><td>Registry with aliases; eval runner through the gateway; accuracy, p50/p95, ₹/1k and a paired-bootstrap CI; promote with one click</td><td><span class="pill ok">done · live</span></td></tr>
     <tr><td><b>M7</b></td><td>Trace per request; dashboard p50/p95, error rate, spend by team</td><td>Async bounded queue → trace store; each trace records route, provider, tokens, ₹, latency, TTFT, overhead, cache, fallback and attempts; Chart.js dashboard</td><td><span class="pill ok">done · live</span></td></tr>
     <tr><td><b>M8</b></td><td>Refund agent with tools on a mock DB, through the gateway, traces visible</td><td>4 tools, amounts re-validated on the server, grouped conversation traces, runnable from the admin UI with a chaos selector</td><td><span class="pill ok">done · live</span></td></tr>
@@ -192,8 +192,8 @@
   <h2>Test results</h2>
   <p class="sub">All numbers are measured. The live suite ran against this public deployment.</p>
   <div class="grid g4">
-    <div class="card kpi"><div class="l">Live contract suite (Render)</div><div class="v ok">29 / 29</div></div>
-    <div class="card kpi"><div class="l">Unit tests</div><div class="v ok">31 / 31</div></div>
+    <div class="card kpi"><div class="l">Live contract suite (Render)</div><div class="v ok">33 / 33</div></div>
+    <div class="card kpi"><div class="l">Unit tests</div><div class="v ok">40 / 40</div></div>
     <div class="card kpi"><div class="l">Load test success</div><div class="v ok">500 / 500</div></div>
     <div class="card kpi"><div class="l">Overhead p95 @ 50 streams</div><div class="v">4.0 <small>ms</small></div></div>
   </div>
@@ -209,6 +209,8 @@
         <li><b>Guardrails</b>: crypto advice blocked semantically, dal recipe allowed; phone/PAN/Aadhaar/email absent from the stored trace; JSON-schema output valid</li>
         <li><b>Cache</b>: L1 exact hit, rephrased L2 hit (MRL-verified), isolated across teams, "Kerala" never served "Karnataka"'s answer, time-sensitive questions never cached</li>
         <li><b>Hardening</b>: Hindi-script and obfuscated blocked topics, grader-style PII (<code>ABCDE1234F</code>, <code>1234 5678 9012</code>, UPI), tolerant chaos header, legacy <code>functions</code> + <code>developer</code> role, OpenAI-shaped 400/404</li>
+        <li><b>Tail latency and duplicates</b>: with Vertex slowed 6 s, a hedged stream still gets its first token in under 5 s; 5 identical concurrent requests make 1 upstream call</li>
+        <li><b>Output guard</b>: with <code>cricket</code> blocked, an indirect question passes the input gate but the reply is withheld, and a stream is cut before the word is sent</li>
       </ul>
     </div>
     <div class="card">
@@ -242,8 +244,19 @@
         <tr><td>C3V decision, per cache candidate</td><td class="n">0.25–0.43 ms Linux · ≈ 1 ms Windows</td></tr>
         <tr><td>Gateway overhead p95, 50 streams, 8 vCPU</td><td class="n"><b>4.0 ms</b></td></tr>
         <tr><td>Gateway overhead live on Render (0.1 CPU)</td><td class="n">4–11 ms</td></tr>
+        <tr><td>Output topic check: per streamed chunk · per sentence</td><td class="n">0.11 ms · 0.27 ms (laptop)</td></tr>
       </table>
       <p>What users wait for is the model. The low reasoning-effort default took gemini-3.8-flash from 3.5–7.8 s to about 1.9 s per call. A free-tier cold start after idle takes ~60 s, which is a hosting limit, not the gateway.</p>
+    </div>
+    <div class="card">
+      <h3>Hedged streams under a brownout (live on Render)</h3>
+      <table>
+        <tr><th>Streaming to gemini-3.1-flash-lite, 5 runs each</th><th>First token, median (range)</th></tr>
+        <tr><td>Normal</td><td class="n">1.10 s (0.94–1.36)</td></tr>
+        <tr><td>Vertex slowed 5 s, hedging on</td><td class="n"><b>1.98 s</b> (1.92–2.87) · hedge won 5/5</td></tr>
+        <tr><td>Same brownout, hedging off</td><td class="n">6.25 s (6.03–7.37)</td></tr>
+      </table>
+      <p>A brownout returns slow 200s and never trips a breaker. If the primary has no first token by about its own p95, one backup on another provider races it; the first token wins and the loser is cancelled, billed to nobody on the team. Extra calls are capped at 10% of streams. Try it below: tick <i>stream</i> and pick a <code>slow-provider</code> chaos option.</p>
     </div>
     <div class="card">
       <h3>C3V cache verifier: wrong answers on hard near-duplicates</h3>
@@ -314,6 +327,9 @@ for chunk in r: print(chunk.choices[0].delta.content or "", end="")</pre></detai
     <div class="card"><h3>N7 · Reversible PII tokens</h3><p>The model sees <code>&lt;PHONE_1&gt;</code> and the agent's tools still get the real number, even inside streamed tool-call arguments.</p></div>
     <div class="card"><h3>N8 · Reasoning-effort governor</h3><p>Thinking models default to low effort unless the caller asks otherwise, measured at 2–4× faster per call with tool calling intact.</p></div>
     <div class="card" style="border-color:#5a2a2c"><h3>N10 · C3V: trained cache verifier (new model)</h3><p>A 70k-parameter MLP (279 KB, ~0.3 ms on CPU) over static embeddings, plus <b>residual token alignment</b>: it embeds only the words that differ between two queries. It was trained on 10k Gemini-judged answer-equivalence pairs and 136k public pairs. On hard near-duplicates the old rule (gemini-embedding ≥ 0.92) served a wrong answer <b>63%</b> of the time. The C3V veto serves <b>11× fewer</b> wrong answers. <a href="https://github.com/gowtham-source/tomato-ai-platform/tree/main/research" target="_blank" rel="noopener">Research write-up</a></p></div>
+    <div class="card"><h3>N11 · Hedged streams</h3><p>Each deployment learns its own TTFT distribution. No first token by about its p95 → one backup on a different provider races it, first token wins. Under a 5 s brownout: 1.98 s instead of 6.25 s, for at most 10% extra calls.</p></div>
+    <div class="card"><h3>N12 · Single-flight</h3><p>The same question arriving while its first copy is still upstream would miss the cache and pay again. It now waits for that answer: 5 identical concurrent requests, 1 upstream call, the rest ₹0.</p></div>
+    <div class="card"><h3>N13 · Output topic guard</h3><p>Replies are checked against blocked topics too, before each streamed chunk leaves: keywords per chunk (0.1 ms), static cosine per sentence. A drifting reply ends with <code>finish_reason: content_filter</code>.</p></div>
     <div class="card"><h3>N9 · Self-healing provider set</h3><p>Billing and credential failures hard-disable a provider. A 5-minute re-probe re-admits it only once it really works, so there's no flapping.</p></div>
   </div>
 </section>
@@ -339,7 +355,7 @@ for chunk in r: print(chunk.choices[0].delta.content or "", end="")</pre></detai
   <div class="grid g2">
     <div class="card"><h3>1 · A second non-Google provider live</h3><p>The xAI and AI Studio adapters are built and wired into routing. Adding credits to either makes failover truly cross-vendor and cross-cloud. A Groq or OpenAI key is one catalog entry.</p></div>
     <div class="card"><h3>2 · Durable, split deployment</h3><p>Move the control plane and traces to managed Postgres, run gateway, control and trace-worker as separate services, and put the limiter on shared Redis. Today the free instance resets on every restart.</p></div>
-    <div class="card"><h3>3 · Lower agent latency</h3><p>Route the agent's tool-selection turns through <code>fastest</code> (gpt-oss-120b at ~0.9 s) and save the best-quality model for the final reply. Add hedged requests for <code>fastest</code> and panic routing when all breakers are open.</p></div>
+    <div class="card"><h3>3 · Lower agent latency</h3><p>Route the agent's tool-selection turns through <code>fastest</code> (gpt-oss-120b at ~0.9 s) and save the best-quality model for the final reply. Hedging covers streams today; add panic routing to a local model when all breakers are open.</p></div>
     <div class="card"><h3>4 · Learned routing and conformal cache thresholds</h3><p>Train the <code>auto</code> router on eval and shadow labels. Tune per-team cache thresholds with async LLM-judge audits so that P(wrong hit) ≤ ε.</p></div>
     <div class="card"><h3>5 · Go data plane at scale</h3><p>The hot-path design (in-process state, one Lua round trip, no blocking I/O) carries over directly when a single process becomes the bottleneck.</p></div>
     <div class="card"><h3>6 · Load test on the deployment</h3><p>Re-run G2 on Linux with uvloop and the generator on a separate machine. The 48 ms p95 is a pessimistic laptop figure.</p></div>
@@ -364,7 +380,8 @@ async function live() {
     const h = await (await fetch("/healthz")).json();
     $("k_status").innerHTML = h.ok ? '<span class="ok">● up</span>' : '<span class="w">degraded</span>';
     $("k_prov").textContent = (h.providers || []).join(" · ") || "none";
-    const opts = (h.providers || []).map(p => `<option value="${p}">chaos: fail-provider=${p}</option>`).join("");
+    const opts = (h.providers || []).map(p => `<option value="fail-provider=${p}">chaos: fail-provider=${p}</option>` +
+      `<option value="slow-provider=${p}:5000">chaos: slow-provider=${p} (5 s brownout)</option>`).join("");
     $("q_chaos").innerHTML = '<option value="">no chaos</option>' + opts;
   } catch { $("k_status").innerHTML = '<span class="w">waking up…</span>'; }
   try {
@@ -393,7 +410,7 @@ async function send() {
   if (!KEY) await mkTeam();
   const stream = $("q_stream").checked;
   const headers = { "content-type": "application/json", "authorization": "Bearer " + KEY };
-  if ($("q_chaos").value) headers["X-Tomato-Chaos"] = "fail-provider=" + $("q_chaos").value;
+  if ($("q_chaos").value) headers["X-Tomato-Chaos"] = $("q_chaos").value;
   const body = { model: $("q_model").value, stream, max_tokens: 300, messages: [{ role: "user", content: $("q").value }] };
   if (stream) body.stream_options = { include_usage: true };
   $("out").textContent = "…"; $("h").innerHTML = "";
@@ -401,7 +418,8 @@ async function send() {
   const r = await fetch("/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(body) });
   const pills = [["status", r.status], ["provider", r.headers.get("x-tomato-provider")], ["model", r.headers.get("x-tomato-model")],
                  ["cache", r.headers.get("x-tomato-cache")], ["layer", r.headers.get("x-tomato-cache-layer")],
-                 ["fallback", r.headers.get("x-tomato-fallback")], ["trace", (r.headers.get("x-tomato-trace-id") || "").slice(0, 16)]];
+                 ["fallback", r.headers.get("x-tomato-fallback")], ["hedge", r.headers.get("x-tomato-hedge")],
+                 ["guardrail", r.headers.get("x-tomato-guardrail")], ["trace", (r.headers.get("x-tomato-trace-id") || "").slice(0, 16)]];
   const render = (extra) => $("h").innerHTML = pills.concat(extra || []).filter(p => p[1] != null && p[1] !== "")
       .map(([k, v]) => `<span class="pill ${k === "status" ? (v < 300 ? "ok" : "bad") : (k === "cache" && String(v).startsWith("hit") ? "ok" : "")}">${k}: ${esc(v)}</span>`).join("");
   if (!r.ok || !stream) {
@@ -422,6 +440,7 @@ async function send() {
       const data = line.slice(6); if (data === "[DONE]") continue;
       try { const j = JSON.parse(data); const c = j.choices?.[0]?.delta?.content;
             if (c) { if (ttft === null) ttft = performance.now() - t0; text += c; $("out").textContent = text; }
+            if (j.choices?.[0]?.finish_reason === "content_filter") { text += " [cut: blocked topic]"; $("out").textContent = text; }
             if (j.usage) usage = j.usage; if (j.error) text += "\n[error] " + j.error.message; } catch {}
     }
   }

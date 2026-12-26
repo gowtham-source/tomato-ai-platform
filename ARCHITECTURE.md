@@ -18,11 +18,11 @@ and about 4 ms of overhead.
 | 1 | Auth & limits | SHA-256 hashed key → team config (5 s in-memory cache); RPM check; INR budget **reserved** at the priciest model in the fallback chain | `auth.py`, `limits.py` |
 | 2 | Prompt render | `X-Tomato-Prompt: slug[:alias]` renders a registry template with `X-Tomato-Prompt-Vars` | `prompts.py` |
 | 3 | Input guardrails | Reversible PII tokens (PAN, Aadhaar, VID, cards, UPI, phones, emails, Unicode and spelled-out digits); blocked topics (normalised keywords, static cosine, multilingual embedding for non-Latin text) | `guardrails.py`, `gateway.py` |
-| 4 | Semantic cache | L1 exact hash → slot-signature partition → L2 static cosine (≥ 0.80) → **C3V** (local reject, or veto) → gemini-embedding verify (≥ 0.92) | `cache.py`, `verifier.py` |
-| 5 | Router | Team policy (`cheapest` / `fastest` / `best_quality`, per route) or explicit model → deployment chain ordered by breaker state, 429 cooldown and Peak-EWMA latency; `X-Tomato-Chaos` fails a provider synthetically | `router.py`, `catalog.py` |
+| 4 | Semantic cache | L1 exact hash → slot-signature partition → L2 static cosine (≥ 0.80) → **C3V** (local reject, or veto) → gemini-embedding verify (≥ 0.92). On a miss, an identical request already upstream is awaited instead of sent again (**single-flight**, non-stream) | `cache.py`, `verifier.py`, `gateway.py` |
+| 5 | Router | Team policy (`cheapest` / `fastest` / `best_quality`, per route) or explicit model → deployment chain ordered by breaker state, 429 cooldown and Peak-EWMA latency; `X-Tomato-Chaos` fails (`fail-provider`) or slows (`slow-provider`) a provider synthetically | `router.py`, `catalog.py` |
 | 6 | Provider adapters | OpenAI wire format; Gemini thought signatures stored and re-injected; legacy `functions` translated; `reasoning_effort=low` for thinking models | `providers.py` |
-| 7 | Failover | Retry with full jitter on 5xx / 429 / timeout, next deployment on failure, 400/422 → a different model; whole-request deadline 55 s; failover only before the first streamed byte | `gateway.py` |
-| 8 | Output guardrails | JSON schema validation with one repair; code fences stripped; streamed tool-call deltas re-indexed; PII restored for the caller, redacted for traces | `gateway.py`, `guardrails.py` |
+| 7 | Failover | Retry with full jitter on 5xx / 429 / timeout, next deployment on failure, 400/422 → a different model; whole-request deadline 55 s; failover only before the first streamed byte. Streams are **hedged**: no first token by about the deployment's p95 TTFT → one backup on another provider races it, first token wins | `gateway.py`, `router.py` |
+| 8 | Output guardrails | Blocked topics on the reply too (non-stream withheld, streams cut with `finish_reason: content_filter` before a blocked word is sent); JSON schema validation with one repair; code fences stripped; streamed tool-call deltas re-indexed; PII restored for the caller, redacted for traces | `gateway.py`, `guardrails.py` |
 | 9 | Settle (async) | Exact spend from provider usage; cache write (only schema-valid, not time-sensitive); trace put on a bounded queue | `limits.py`, `cache.py`, `traces.py` |
 
 The hot path ends when the last SSE byte is written. Trace storage, budget settle, cache writes, shadow traffic
@@ -88,7 +88,8 @@ Money is stored as integer **micro-INR** throughout, so it never accumulates flo
 ### In-process
 
 - **Cache index:** per team namespace, static 256-d vectors, MRL 768-d vectors fetched lazily, slot signature, TTL.
-- **Router health:** per deployment; breaker state, Peak-EWMA, 429 cooldown, hard-disable on 401/402/403 with a 5-minute re-probe.
+- **Router health:** per deployment; breaker state, Peak-EWMA, 429 cooldown, hard-disable on 401/402/403 with a 5-minute re-probe; the last 64 stream TTFTs (hedge delay) and a rolling hedge budget.
+- **Single-flight map:** cache key of each non-stream request in flight → a future its identical followers wait on.
 
 ## 4. Latency on CPU
 
@@ -101,6 +102,8 @@ Nothing in the platform needs a GPU.
 | C3V decision, per cache candidate | 0.25–0.43 ms on the Linux box, ≈ 1.0 ms p50 on a Windows laptop |
 | Gateway overhead, 50 concurrent streams, Linux 8 vCPU + uvloop (provider time excluded) | p50 0.84 ms · p95 **4.0 ms** · p99 11.6 ms |
 | Gateway overhead on Render free tier (0.1 CPU), live `X-Tomato-Overhead-Ms` | 4–11 ms |
+| Output topic guard, laptop: keyword check per streamed chunk · per finished sentence (keywords + static cosine) | p50 0.11 ms · 0.27 ms |
+| Hedging and single-flight bookkeeping (one task, one dict lookup) | microseconds |
 
 Response time as users feel it is dominated by the provider, not the gateway. A thinking model at default effort
 took 3.5–7.8 s; the reasoning-effort governor (`low`) brought gemini-3.8-flash to about 1.9 s. Free-tier cold starts
@@ -116,6 +119,9 @@ took 3.5–7.8 s; the reasoning-effort governor (`low`) brought gemini-3.8-flash
 | Budgets | Reserve at the priciest model in the chain, settle from actual usage | Charge after the call | Failover can never overshoot a budget; unused reservation is refunded at settle. |
 | Failover | Before the first streamed byte only | Mid-stream retry | Mid-stream retry would duplicate or garble tokens the client already received. |
 | 429 handling | Per-deployment cooldown | Trip the provider breaker | One model's quota must not take down every model on that provider. |
+| Tail latency | Hedge streams at about p95 TTFT, at most 10% extra calls | Wait for the 20 s TTFT timeout, then fail over | A brownout returns slow 200s and never trips a breaker; hedging bounds the wait. The price is the cancelled call's input tokens, capped by the hedge budget and added to the Vertex spend cap. Non-stream calls are not hedged (a duplicate full generation costs too much); they get the 25 s per-attempt cap instead. |
+| Duplicate traffic | Single-flight on the exact cache key | Let every copy go upstream | Same correctness bar as an L1 exact hit. Streams are not coalesced: a follower would wait for the whole answer instead of its first token. |
+| Output topic guard | Keywords on every chunk, static cosine per sentence (≥ 0.45) | Buffer the whole stream, or an LLM judge | Streaming stays live and a blocked word never leaves; a purely semantic match can let the start of one sentence through. Hindi replies get the keyword pass only. |
 | Storage | SQLite + Redis mirror | Managed Postgres | Free hosting. Keys and prompts survive restarts through Redis; the schema is Postgres-compatible. |
 | Topology | One container (`SERVICE_ROLE=all`) | Separate services | Free tier allows one web service; split roles and the Redis trace worker are already built. |
 | Providers | Vertex Gemini + Vertex MaaS (OpenAI gpt-oss, Gemma, xAI Grok) | Several cloud accounts | These were the funded accounts. xAI and AI Studio adapters are built and re-enter automatically once their billing works. |

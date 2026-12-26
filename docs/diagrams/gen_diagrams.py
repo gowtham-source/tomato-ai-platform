@@ -72,15 +72,15 @@ def gateway():
                                                "INR budget reserved at", "priciest model in chain"])
     d.card(X[2], R1, 200, H, "Input guardrails", ["PII redaction: PAN,", "Aadhaar, UPI, cards,",
                                                   "phones (incl. Hindi)", "Blocked topics refused"])
-    d.card(X[3], R1, 200, H, "Semantic cache", ["L1 exact · L2 static", "256-d + slot signature",
-                                                "C3V veto (≤ 1.3 ms)", "gemini-embedding verify"])
+    d.card(X[3], R1, 200, H, "Semantic cache", ["L1 exact · slots · L2", "C3V veto (≤ 1.3 ms)",
+                                                "gemini-embedding verify", "Single-flight dedup"])
     d.card(X[4], R1, 200, H, "Router", ["Team policy or model", "Breaker + Peak-EWMA",
-                                        "Failover: 5xx, 429,", "timeout, chaos header"])
+                                        "Failover + chaos header", "Hedged streams (p95)"])
     d.card(X[5], R1, 200, H, "Provider adapters", ["OpenAI wire format", "Tool calls and thought",
                                                    "signatures mapped", "Reasoning effort: low"])
     d.card(X[5], R2, 200, H, "LLM providers", ["Vertex Gemini 3.x", "Vertex MaaS: gpt-oss,",
                                                "Gemma 4, Grok 4.20", "xAI · AI Studio"], "ext")
-    d.card(X[4], R2, 200, H, "Output guardrails", ["JSON schema repair", "Code-fence stripping",
+    d.card(X[4], R2, 200, H, "Output guardrails", ["Blocked-topic check", "JSON schema repair",
                                                    "Tool-call delta index", "PII redacted in traces"])
     d.card(X[3], R2, 200, H, "Settle", ["Spend charged in INR", "Cache write if schema-",
                                         "valid, not time-bound", "Trace emitted"])

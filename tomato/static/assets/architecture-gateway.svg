@@ -45,16 +45,16 @@
 <text x="672" y="317" font-size="13" fill="#aab2c0">Blocked topics refused</text>
 <rect x="936" y="212" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
 <text x="952" y="245" font-size="15" font-weight="700" fill="#e6e8ee">Semantic cache</text>
-<text x="952" y="263" font-size="13" fill="#aab2c0">L1 exact · L2 static</text>
-<text x="952" y="281" font-size="13" fill="#aab2c0">256-d + slot signature</text>
-<text x="952" y="299" font-size="13" fill="#aab2c0">C3V veto (≤ 1.3 ms)</text>
-<text x="952" y="317" font-size="13" fill="#aab2c0">gemini-embedding verify</text>
+<text x="952" y="263" font-size="13" fill="#aab2c0">L1 exact · slots · L2</text>
+<text x="952" y="281" font-size="13" fill="#aab2c0">C3V veto (≤ 1.3 ms)</text>
+<text x="952" y="299" font-size="13" fill="#aab2c0">gemini-embedding verify</text>
+<text x="952" y="317" font-size="13" fill="#aab2c0">Single-flight dedup</text>
 <rect x="1216" y="212" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
 <text x="1232" y="245" font-size="15" font-weight="700" fill="#e6e8ee">Router</text>
 <text x="1232" y="263" font-size="13" fill="#aab2c0">Team policy or model</text>
 <text x="1232" y="281" font-size="13" fill="#aab2c0">Breaker + Peak-EWMA</text>
-<text x="1232" y="299" font-size="13" fill="#aab2c0">Failover: 5xx, 429,</text>
-<text x="1232" y="317" font-size="13" fill="#aab2c0">timeout, chaos header</text>
+<text x="1232" y="299" font-size="13" fill="#aab2c0">Failover + chaos header</text>
+<text x="1232" y="317" font-size="13" fill="#aab2c0">Hedged streams (p95)</text>
 <rect x="1496" y="212" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
 <text x="1512" y="245" font-size="15" font-weight="700" fill="#e6e8ee">Provider adapters</text>
 <text x="1512" y="263" font-size="13" fill="#aab2c0">OpenAI wire format</text>
@@ -69,8 +69,8 @@
 <text x="1512" y="557" font-size="13" fill="#aab2c0">xAI · AI Studio</text>
 <rect x="1216" y="452" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
 <text x="1232" y="485" font-size="15" font-weight="700" fill="#e6e8ee">Output guardrails</text>
-<text x="1232" y="503" font-size="13" fill="#aab2c0">JSON schema repair</text>
-<text x="1232" y="521" font-size="13" fill="#aab2c0">Code-fence stripping</text>
+<text x="1232" y="503" font-size="13" fill="#aab2c0">Blocked-topic check</text>
+<text x="1232" y="521" font-size="13" fill="#aab2c0">JSON schema repair</text>
 <text x="1232" y="539" font-size="13" fill="#aab2c0">Tool-call delta index</text>
 <text x="1232" y="557" font-size="13" fill="#aab2c0">PII redacted in traces</text>
 <rect x="936" y="452" width="200" height="128" rx="10" fill="#171a21" stroke="#e5484d" stroke-width="1.5"/>
