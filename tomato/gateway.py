@@ -6,8 +6,15 @@ Hot path (synchronous, in order):
   -> upstream dispatch with retry/failover -> stream to client.
 The hot path ends when the last byte ([DONE]) is written. Settlement, trace emission, cache
 writes and shadow traffic all run after that, off the request path.
+
+Tail latency and cost extras:
+  - hedged streams: no first token from the primary by ~its p95 TTFT -> one backup on another
+    provider races it; first token wins, the loser is cancelled (bounded by HEDGE_MAX_PCT).
+  - single-flight: identical concurrent non-stream requests share one upstream call.
+  - output topic guard: a reply drifting into a blocked topic ends with finish_reason=content_filter.
 """
 import asyncio
+import hashlib
 import json
 import random
 import re
@@ -19,13 +26,13 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import auth, embed, prompts, router, traces
-from .cache import cache
+from .cache import cache, normalise as cache_normalise
 from .catalog import MODELS, micro_inr, usd_cost
 from .config import settings
 from .guardrails import (Redactor, StreamRestorer, keyword_topic_hit, message_text, redact_messages, topic_normalise,
                          schema_of, validate_json, strip_fences, redact_text_for_log)
 from .limits import estimate_micro_inr, limiter
-from .providers import UpstreamError, complete, stream, thought_sigs
+from .providers import Chaos, UpstreamError, complete, stream, thought_sigs
 
 api = APIRouter()
 TOPIC_THRESHOLD = 0.42  # calibrated on potion-base-8M: on-topic 0.46-0.55, off-topic ~-0.05
@@ -52,6 +59,31 @@ def est_tokens(body: dict) -> int:
     if body.get("tools"):
         n += len(json.dumps(body["tools"]))
     return max(1, n // 4) + 4 * len(body.get("messages") or [])
+
+
+def parse_chaos(header: str) -> Chaos:
+    """`fail-provider=a,b` (required contract) and `slow-provider=a:3000,b` (brownout, ms before the
+    first byte, default 3000, max 15000). Separators `;` or `&`; case and `_`/`-` insensitive."""
+    fail, slow = set(), {}
+    for part in re.split(r"[;&]", header or ""):
+        k, _, v = part.partition("=")
+        k = k.strip().lower().replace("_", "-")
+        if k in ("fail-provider", "fail-providers"):
+            fail.update(p.strip().lower() for p in v.split(",") if p.strip())
+        elif k in ("slow-provider", "slow-providers"):
+            for item in v.split(","):
+                name, _, ms = item.strip().partition(":")
+                if name.strip():
+                    try:
+                        d = float(ms) if ms.strip() else 3000.0
+                    except ValueError:
+                        d = 3000.0
+                    slow[name.strip().lower()] = min(max(d, 0.0), 15000.0)
+    return Chaos(fail, slow)
+
+
+def _slowed(chaos, provider: str) -> bool:
+    return provider in (getattr(chaos, "slow", None) or {})
 
 
 def resolve_policy(team: auth.TeamCfg, route: str | None, header_policy: str | None) -> str:
@@ -173,6 +205,7 @@ class Ctx:
         self.status = 200
         self.error = None
         self.usage_estimated = False
+        self.hedge = None  # None | won | lost | failed
 
 
 @api.get("/v1/models")
@@ -209,12 +242,7 @@ async def chat_completions(request: Request):
     is_stream = bool(body.get("stream"))
     client_wants_usage = bool((body.get("stream_options") or {}).get("include_usage"))
     requested = body.get("model") or "auto"
-    chaos = set()
-    ch = hdr.get("x-tomato-chaos", "")
-    for part in re.split(r"[;&]", ch):
-        k, _, v = part.partition("=")
-        if k.strip().lower().replace("_", "-") in ("fail-provider", "fail-providers"):
-            chaos.update(p.strip().lower() for p in v.split(",") if p.strip())
+    chaos = parse_chaos(hdr.get("x-tomato-chaos", ""))
 
     # ------------------------------------------------------------------ prompt registry
     prompt_slug, prompt_version = None, None
@@ -299,68 +327,199 @@ async def chat_completions(request: Request):
         hit, info = await cache.lookup(team.id, ns_key, last_user, team.cache_threshold)
         ctx.cache_info = info
         if hit is not None:
-            ctx.cache = "hit"
-            ctx.served_model = hit.get("model")
-            ctx.provider = "cache"
-            await limiter.settle(ctx.trace_id, team.id, 0, 0)
-            resp = json.loads(json.dumps(hit))
-            resp["id"] = "chatcmpl-" + uuid.uuid4().hex[:24]
-            resp["created"] = int(time.time())
-            resp["usage"] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached": True}
-            content = (resp["choices"][0]["message"] or {}).get("content") or ""
-            _finish_trace(ctx, team, key, body, requested, resolved_policy, is_stream, hdr, prompt_slug, prompt_version, content)
-            heads = {"X-Tomato-Cache": "hit", "X-Tomato-Cache-Layer": str(info.get("layer")), "X-Tomato-Trace-Id": ctx.trace_id,
-                     "X-Tomato-Provider": "cache", "X-Tomato-Model": str(hit.get("model")), "X-Tomato-Cost-Micro-INR": "0"}
-            if is_stream:
-                return StreamingResponse(_replay_sse(resp, client_wants_usage), media_type="text/event-stream", headers=heads)
-            return JSONResponse(resp, headers=heads)
+            return await _serve_hit(ctx, team, key, body, requested, resolved_policy, is_stream, hdr, prompt_slug,
+                                    prompt_version, hit, client_wants_usage)
         ctx.cache = "miss"
     else:
         ctx.cache = f"bypass:{why}"
+
+    # ------------------------------------------------------------------ single-flight
+    # the same question arriving again while its first copy is still upstream would miss the cache
+    # (nothing stored yet) and pay again: wait for the first copy's answer instead
+    flight = None
+    if eligible and settings.coalesce and not is_stream:
+        fkey = flights.key(ns_key, last_user)
+        leader = flights.inflight.get(fkey)
+        if leader is None:
+            flight = (fkey, flights.lead(fkey))
+        else:
+            left = settings.request_deadline_s - (time.perf_counter() - ctx.t0)
+            try:
+                shared = await asyncio.wait_for(asyncio.shield(leader), max(1.0, left - 3))
+            except asyncio.TimeoutError:
+                shared = None
+            if shared is not None:
+                router.counters["coalesced"] += 1
+                cache.stats.inc(team.id, "coalesced")
+                ctx.cache_info = {"layer": "coalesced"}
+                return await _serve_hit(ctx, team, key, body, requested, resolved_policy, is_stream, hdr, prompt_slug,
+                                        prompt_version, shared, client_wants_usage)
+            # the first copy failed: try on our own
 
     # ------------------------------------------------------------------ dispatch
     if is_stream and not schema:
         return await _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, resolved_policy, hdr,
                                       prompt_slug, prompt_version, client_wants_usage, ns_key, last_user, experiment)
-    resp = await _dispatch_once(ctx, chain, body, chaos)
-    if isinstance(resp, JSONResponse):
-        await limiter.settle(ctx.trace_id, team.id, 0, 0)
-        _finish_trace(ctx, team, key, body, requested, resolved_policy, is_stream, hdr, prompt_slug, prompt_version, "", experiment)
-        return resp
-    model_obj, dep, data = resp
-    if schema:
-        data = await _schema_repair(ctx, model_obj, dep, body, data, schema, chaos)
-    elif (body.get("response_format") or {}).get("type") == "json_object":
-        m0 = (data.get("choices") or [{}])[0].get("message") or {}
-        if isinstance(m0.get("content"), str):
-            m0["content"] = strip_fences(m0["content"])
-    _account(ctx, model_obj, dep, data)
-    msg = (data.get("choices") or [{}])[0].get("message") or {}
-    # the model can *generate* new PII: redact it for the trace store too
-    redacted_out = redact_text_for_log(msg.get("content") or json.dumps(msg.get("tool_calls") or ""))
-    schema_ok = (data.get("tomato") or {}).get("schema_valid", True)
-    if ns_key and eligible and schema_ok and not msg.get("tool_calls") and data["choices"][0].get("finish_reason") in ("stop", None):
-        _bg(cache.store(team.id, ns_key, last_user, json.loads(json.dumps(data)), team.cache_ttl_s, data.get("model")))
-    for ch_ in data.get("choices") or []:
-        restore_message(ch_.get("message") or {}, red)
-    await limiter.settle(ctx.trace_id, team.id, ctx.cost, ctx.tokens_in + ctx.tokens_out)
-    ctx.ttft_client_ms = (time.perf_counter() - ctx.t0) * 1000
-    _finish_trace(ctx, team, key, body, requested, resolved_policy, is_stream, hdr, prompt_slug, prompt_version, redacted_out, experiment)
-    _maybe_shadow(team, body, model_obj, data, ctx)
-    heads = _resp_headers(ctx)
-    if is_stream:  # stream + json_schema: buffered for validation, replayed as SSE
-        return StreamingResponse(_replay_sse(data, client_wants_usage), media_type="text/event-stream", headers=heads)
-    return JSONResponse(data, headers=heads)
+    share = None
+    try:
+        resp = await _dispatch_once(ctx, chain, body, chaos)
+        if isinstance(resp, JSONResponse):
+            await limiter.settle(ctx.trace_id, team.id, 0, 0)
+            _finish_trace(ctx, team, key, body, requested, resolved_policy, is_stream, hdr, prompt_slug, prompt_version, "", experiment)
+            return resp
+        model_obj, dep, data = resp
+        if schema:
+            data = await _schema_repair(ctx, model_obj, dep, body, data, schema, chaos)
+        elif (body.get("response_format") or {}).get("type") == "json_object":
+            m0 = (data.get("choices") or [{}])[0].get("message") or {}
+            if isinstance(m0.get("content"), str):
+                m0["content"] = strip_fences(m0["content"])
+        _account(ctx, model_obj, dep, data)
+        msg = (data.get("choices") or [{}])[0].get("message") or {}
+        # the model can *generate* new PII: redact it for the trace store too
+        redacted_out = redact_text_for_log(msg.get("content") or json.dumps(msg.get("tool_calls") or ""))
+        _guard_output(ctx, team, data)
+        schema_ok = (data.get("tomato") or {}).get("schema_valid", True)
+        if ns_key and eligible and schema_ok and not msg.get("tool_calls") and data["choices"][0].get("finish_reason") in ("stop", None):
+            share = json.loads(json.dumps(data))  # before PII restore (cache-eligible requests carry none anyway)
+            _bg(cache.store(team.id, ns_key, last_user, share, team.cache_ttl_s, data.get("model")))
+        for ch_ in data.get("choices") or []:
+            restore_message(ch_.get("message") or {}, red)
+        await limiter.settle(ctx.trace_id, team.id, ctx.cost, ctx.tokens_in + ctx.tokens_out)
+        ctx.ttft_client_ms = (time.perf_counter() - ctx.t0) * 1000
+        _finish_trace(ctx, team, key, body, requested, resolved_policy, is_stream, hdr, prompt_slug, prompt_version, redacted_out, experiment)
+        _maybe_shadow(team, body, model_obj, data, ctx)
+        heads = _resp_headers(ctx)
+        if is_stream:  # stream + json_schema: buffered for validation, replayed as SSE
+            return StreamingResponse(_replay_sse(data, client_wants_usage), media_type="text/event-stream", headers=heads)
+        return JSONResponse(data, headers=heads)
+    finally:
+        if flight:
+            flights.finish(*flight, share)
+
+
+async def _serve_hit(ctx, team, key, body, requested, policy, is_stream, hdr, prompt_slug, prompt_version, hit,
+                     client_wants_usage):
+    """Answer from a stored (cache) or shared (single-flight) response: zero cost, reservation released."""
+    ctx.cache = "hit"
+    ctx.served_model = hit.get("model")
+    ctx.provider = "cache"
+    await limiter.settle(ctx.trace_id, team.id, 0, 0)
+    resp = json.loads(json.dumps(hit))
+    resp["id"] = "chatcmpl-" + uuid.uuid4().hex[:24]
+    resp["created"] = int(time.time())
+    resp["usage"] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached": True}
+    content = (resp["choices"][0]["message"] or {}).get("content") or ""
+    _finish_trace(ctx, team, key, body, requested, policy, is_stream, hdr, prompt_slug, prompt_version, content)
+    heads = {"X-Tomato-Cache": "hit", "X-Tomato-Cache-Layer": str(ctx.cache_info.get("layer")), "X-Tomato-Trace-Id": ctx.trace_id,
+             "X-Tomato-Provider": "cache", "X-Tomato-Model": str(hit.get("model")), "X-Tomato-Cost-Micro-INR": "0"}
+    if is_stream:
+        return StreamingResponse(_replay_sse(resp, client_wants_usage), media_type="text/event-stream", headers=heads)
+    return JSONResponse(resp, headers=heads)
+
+
+class _Flights:
+    """Single-flight for identical concurrent non-stream requests: same cache namespace (team, route,
+    prompt version, generation params, earlier turns) and the same normalised last turn, i.e. exactly
+    what an L1 exact cache hit would match a moment later. Followers get the leader's answer at zero
+    cost; if the leader fails they dispatch on their own. Streams are not coalesced (a follower would
+    wait for the whole answer instead of its first token)."""
+
+    def __init__(self):
+        self.inflight: dict[str, asyncio.Future] = {}
+
+    @staticmethod
+    def key(ns_key: str, text: str) -> str:
+        return ns_key + ":" + hashlib.sha256(cache_normalise(text).encode()).hexdigest()
+
+    def lead(self, k: str) -> asyncio.Future:
+        f = asyncio.get_running_loop().create_future()
+        self.inflight[k] = f
+        return f
+
+    def finish(self, k: str, f: asyncio.Future, value) -> None:
+        if not f.done():
+            f.set_result(value)
+        if self.inflight.get(k) is f:
+            del self.inflight[k]
+
+
+flights = _Flights()
+
+OUTPUT_WITHHELD = "This response was withheld by your team's topic policy."
+
+
+def output_blocked_topic(team: auth.TeamCfg, text: str) -> tuple[str | None, float]:
+    """Blocked-topic check on model *output*: keywords, then sentence-level static similarity
+    (batch-embedded; about 0.1 ms per sentence on CPU). English model; Hindi output gets the
+    keyword check only (the multilingual pass costs a network call)."""
+    if not team.blocked_topics or not text or not text.strip():
+        return None, 0.0
+    hit = keyword_topic_hit(text, team.blocked_topics)
+    if hit:
+        return hit, 1.0
+    sents = [s for s in re.split(r"[.!?\n।]+", topic_normalise(text)) if len(s.split()) >= 3]
+    if not sents:
+        return None, 0.0
+    sims = embed.static_embed(sents[:64]) @ topic_vecs(team).T
+    i, j = np.unravel_index(int(np.argmax(sims)), sims.shape)
+    best = float(sims[i, j])
+    return (team.blocked_topics[j], best) if best >= settings.output_topic_threshold else (None, best)
+
+
+def _guard_output(ctx: Ctx, team: auth.TeamCfg, data: dict) -> bool:
+    """Non-stream output guard: withhold a reply that drifted into a blocked topic."""
+    if not (settings.output_topic_guard and team.blocked_topics):
+        return False
+    ch0 = (data.get("choices") or [{}])[0]
+    msg = ch0.get("message") or {}
+    if not isinstance(msg.get("content"), str):
+        return False
+    topic, score = output_blocked_topic(team, msg["content"])
+    if not topic:
+        return False
+    ctx.guard["output_blocked_topic"] = {"topic": topic, "score": round(score, 3)}
+    router.counters["output_topic_blocked"] += 1
+    msg["content"] = OUTPUT_WITHHELD
+    ch0["finish_reason"] = "content_filter"
+    return True
+
+
+def _take_sentences(buf: str, final: bool) -> tuple[str, str]:
+    """Split the complete sentences off a streamed buffer -> (to_check, carry)."""
+    if final or len(buf) > 400:
+        return buf, ""
+    k = max(buf.rfind(x) for x in ".!?\n।")
+    return (buf[:k + 1], buf[k + 1:]) if k >= 0 else ("", buf)
 
 
 def _resp_headers(ctx: Ctx) -> dict:
     total = (time.perf_counter() - ctx.t0) * 1000
-    return {
+    heads = {
         "X-Tomato-Trace-Id": ctx.trace_id, "X-Tomato-Provider": str(ctx.provider), "X-Tomato-Model": str(ctx.served_model),
         "X-Tomato-Cache": ctx.cache, "X-Tomato-Fallback": str(len(ctx.attempts) > 1).lower(),
         "X-Tomato-Cost-Micro-INR": str(ctx.cost),
         "X-Tomato-Overhead-Ms": f"{max(0.0, total - ctx.upstream_ms):.2f}",
     }
+    if ctx.hedge:
+        heads["X-Tomato-Hedge"] = ctx.hedge
+    if "output_blocked_topic" in ctx.guard:
+        heads["X-Tomato-Guardrail"] = "output_blocked_topic"
+    return heads
+
+
+def _note_upstream_error(dep, model_obj, e: UpstreamError) -> None:
+    """Breaker and cooldown bookkeeping for one failed attempt. Chaos failures never touch health."""
+    if e.chaos:
+        return
+    br = router.breakers[dep.provider]
+    if e.status == 429:  # quota is per model/deployment: cool it down, don't trip the provider
+        router.h(dep, model_obj).rate_limited(e.retry_after)
+        br.release_probe()
+    elif e.kind in ("retryable", "provider_fatal"):
+        br.failure(hard=e.kind == "provider_fatal")
+    else:
+        br.release_probe()
 
 
 async def _dispatch_once(ctx: Ctx, chain, body, chaos):
@@ -415,14 +574,7 @@ async def _dispatch_once(ctx: Ctx, chain, body, chaos):
                 last_err = e
                 ctx.attempts.append({"provider": dep.provider, "model": model_obj.name, "status": e.status,
                                      "error": e.message[:200], "chaos": e.chaos, "ms": round(dt, 1)})
-                if not e.chaos:
-                    if e.status == 429:  # quota is per model/deployment: cool it down, don't trip the provider
-                        router.h(dep, model_obj).rate_limited(e.retry_after)
-                        br.release_probe()
-                    elif e.kind in ("retryable", "provider_fatal"):
-                        br.failure(hard=e.kind == "provider_fatal")
-                    else:
-                        br.release_probe()
+                _note_upstream_error(dep, model_obj, e)
                 if not e.failover and e.status in (400, 422) and len(rejected) < 2:
                     rejected.add(model_obj.name)  # this model rejected the request shape: try a different model
                     first_client_err = first_client_err or e
@@ -507,14 +659,126 @@ async def _replay_sse(resp: dict, include_usage: bool):
     yield "data: [DONE]\n\n"
 
 
+async def _aclose_quiet(gen) -> None:
+    try:
+        await asyncio.wait_for(gen.aclose(), 2)
+    except BaseException:  # noqa: BLE001
+        pass
+
+
+def _reap(t: asyncio.Task) -> None:
+    """Done-callback for an abandoned attempt: close a stream it opened anyway, swallow its error."""
+    if t.cancelled():
+        return
+    if t.exception() is None:
+        _bg(_aclose_quiet(t.result()))
+
+
+async def _open_stream(ctx, chain, idx, body, chaos, rejected, tried, hedge_ok):
+    """Open chain[idx]'s upstream stream. With hedging on, if no first token arrives by the
+    hedge delay, race one backup on another provider: the first token wins and the loser is
+    cancelled (the team is billed only for the winner). Returns (model, dep, gen, own_ttft_ms);
+    raises the primary's UpstreamError if nothing opened."""
+    model_obj, dep = chain[idx]
+    t0 = time.perf_counter()
+    if not hedge_ok:
+        gen = await stream(dep.provider, dep.upstream_model, body, chaos)
+        return model_obj, dep, gen, (time.perf_counter() - t0) * 1000
+    primary = asyncio.create_task(stream(dep.provider, dep.upstream_model, body, chaos))
+    try:
+        done, _ = await asyncio.wait({primary}, timeout=router.hedge_delay_s(dep, model_obj))
+    except BaseException:
+        primary.cancel()
+        raise
+    if done:
+        return model_obj, dep, primary.result(), (time.perf_counter() - t0) * 1000
+    target = router.hedge_target(chain, idx, rejected, tried, chaos)
+    if target is not None and not router.hedge_budget.try_spend():
+        router.counters["hedge_budget_denied"] += 1
+        target = None
+    if target is None:
+        gen = await primary  # cancelling this request cancels the awaited task too
+        return model_obj, dep, gen, (time.perf_counter() - t0) * 1000
+
+    hm, hd = target
+    tried.add((hm.name, hd))  # the failover loop must not call it again
+    router.retry_budgets[hd.provider].note_request()
+    router.counters["hedge_fired"] += 1
+    th = time.perf_counter()
+    hedge = asyncio.create_task(stream(hd.provider, hd.upstream_model, body, chaos))
+    pending, win, primary_err, hedge_err = {primary, hedge}, None, None, None
+    try:
+        while pending and win is None:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for t in (primary, hedge):  # primary first: it wins a tie
+                if t not in done:
+                    continue
+                exc = t.exception()
+                if exc is None:
+                    if win is None:
+                        win = t
+                    else:  # both opened in the same tick
+                        _bg(_aclose_quiet(t.result()))
+                elif not isinstance(exc, UpstreamError):
+                    raise exc
+                elif t is primary:
+                    primary_err = exc
+                else:
+                    hedge_err = exc
+                    router.counters["hedge_failed"] += 1
+                    _note_upstream_error(hd, hm, exc)
+                    ctx.attempts.append({"provider": hd.provider, "model": hm.name, "hedge": True, "status": exc.status,
+                                         "error": exc.message[:200], "waited_ms": round((time.perf_counter() - th) * 1000, 1)})
+    except BaseException:
+        primary.cancel()
+        hedge.cancel()
+        raise
+    if win is None:  # both failed; the hedge's failure is already recorded
+        ctx.hedge = "failed"
+        raise primary_err
+    est_in = est_tokens(body)
+    if win is hedge:
+        primary.cancel()
+        primary.add_done_callback(_reap)
+        waited = (time.perf_counter() - t0) * 1000
+        if primary_err is None:
+            ctx.attempts.append({"provider": dep.provider, "model": model_obj.name, "hedged_out": True,
+                                 "waited_ms": round(waited, 1)})
+            router.breakers[dep.provider].release_probe()  # cancelled, not failed
+            if not _slowed(chaos, dep.provider):
+                router.h(dep, model_obj).observe(waited)  # censored TTFT: it was at least this slow
+            router.spend_cap.add(dep.provider, usd_cost(model_obj, est_in, 0))  # a cancelled call may still bill input
+        else:
+            _note_upstream_error(dep, model_obj, primary_err)
+            ctx.attempts.append({"provider": dep.provider, "model": model_obj.name, "status": primary_err.status,
+                                 "error": primary_err.message[:200], "chaos": primary_err.chaos,
+                                 "waited_ms": round(waited, 1)})
+        router.counters["hedge_won"] += 1
+        ctx.hedge = "won"
+        return hm, hd, hedge.result(), (time.perf_counter() - th) * 1000
+    hedge.cancel()
+    hedge.add_done_callback(_reap)
+    if hedge_err is None:
+        ctx.attempts.append({"provider": hd.provider, "model": hm.name, "hedge": True, "cancelled": True,
+                             "waited_ms": round((time.perf_counter() - th) * 1000, 1)})
+        router.spend_cap.add(hd.provider, usd_cost(hm, est_in, 0))
+        router.counters["hedge_lost"] += 1
+    ctx.hedge = "failed" if hedge_err else "lost"
+    return model_obj, dep, primary.result(), (time.perf_counter() - t0) * 1000
+
+
 async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, policy, hdr, prompt_slug,
                            prompt_version, client_wants_usage, ns_key, last_user, experiment):
     """Fail over freely until the first upstream chunk arrives; only then commit HTTP 200 to the client."""
     opened = None
     last_err = None
     rejected, first_client_err = set(), None
-    for model_obj, dep in chain:
-        if model_obj.name in rejected:
+    tried: set = set()  # deployments already raced as hedges
+    hedge_on = settings.hedge_enabled and hdr.get("x-tomato-hedge", "").strip().lower() not in ("off", "0", "false", "no")
+    if hedge_on:
+        router.hedge_budget.note_request()
+    for idx, (model_obj, dep) in enumerate(chain):
+        if model_obj.name in rejected or (model_obj.name, dep) in tried:
             continue
         if (time.perf_counter() - ctx.t0) > settings.request_deadline_s - 3:
             ctx.attempts.append({"skipped": "deadline"})
@@ -529,13 +793,16 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
             rb.note_request()
             t = time.perf_counter()
             try:
-                gen = await stream(dep.provider, dep.upstream_model, body, chaos)
+                om, od, gen, own_ms = await _open_stream(ctx, chain, idx, body, chaos, rejected, tried,
+                                                         hedge_on and tries == 0 and dep.provider not in chaos)
                 dt = (time.perf_counter() - t) * 1000
                 ctx.ttft_upstream_ms = dt
                 ctx.upstream_ms += dt
-                router.h(dep, model_obj).observe(dt)
-                ctx.attempts.append({"provider": dep.provider, "model": model_obj.name, "ok": True, "ttft_ms": round(dt, 1)})
-                opened = (model_obj, dep, gen)
+                if not _slowed(chaos, od.provider):
+                    router.h(od, om).observe_ttft(own_ms)
+                ctx.attempts.append({"provider": od.provider, "model": om.name, "ok": True, "ttft_ms": round(own_ms, 1),
+                                     **({"hedge": True} if od != dep else {})})
+                opened = (om, od, gen)
                 break
             except UpstreamError as e:
                 dt = (time.perf_counter() - t) * 1000
@@ -543,14 +810,7 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
                 last_err = e
                 ctx.attempts.append({"provider": dep.provider, "model": model_obj.name, "status": e.status,
                                      "error": e.message[:200], "chaos": e.chaos, "ms": round(dt, 1)})
-                if not e.chaos:
-                    if e.status == 429:  # quota is per model/deployment: cool it down, don't trip the provider
-                        router.h(dep, model_obj).rate_limited(e.retry_after)
-                        br.release_probe()
-                    elif e.kind in ("retryable", "provider_fatal"):
-                        br.failure(hard=e.kind == "provider_fatal")
-                    else:
-                        br.release_probe()
+                _note_upstream_error(dep, model_obj, e)
                 if not e.failover and e.status in (400, 422) and len(rejected) < 2:
                     rejected.add(model_obj.name)  # this model rejected the request shape: try a different model
                     first_client_err = first_client_err or e
@@ -596,6 +856,10 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
         cid = "chatcmpl-" + uuid.uuid4().hex[:24]
         created = int(time.time())
         t_stream = time.perf_counter()
+        # output topic guard: a chunk is checked before it is sent. Blocked keywords never reach the
+        # client; a semantic match can let through the start of one sentence (checked when it ends)
+        guard_out = settings.output_topic_guard and bool(team.blocked_topics)
+        check_buf, cut = "", None
         try:
             async for ev in gen:
                 if ev.get("usage"):
@@ -606,6 +870,23 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
                 out_choices = []
                 for c in choices:
                     delta = dict(c.get("delta") or {})
+                    raw = delta.get("content") or ""
+                    if guard_out and (raw or c.get("finish_reason")):
+                        check_buf += raw
+                        # keywords on every chunk (µs), so a blocked word itself never goes out;
+                        # semantic similarity once per completed sentence
+                        kw = keyword_topic_hit(check_buf, team.blocked_topics)
+                        if kw:
+                            cut = (kw, 1.0)
+                        else:
+                            seg, check_buf = _take_sentences(check_buf, bool(c.get("finish_reason")))
+                            ot, osc = output_blocked_topic(team, seg) if seg.strip() else (None, 0.0)
+                            if ot:
+                                cut = (ot, osc)
+                        if cut:
+                            if raw:
+                                content_parts.append(raw)  # billed and kept in the trace, never sent
+                            break
                     if delta.get("content"):
                         content_parts.append(delta["content"])
                         delta["content"] = restorer.feed(delta["content"])
@@ -629,11 +910,18 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
                             if t2:
                                 delta.setdefault("tool_calls", []).append({"index": idx, "function": {"arguments": t2}})
                     out_choices.append({"index": c.get("index", 0), "delta": delta, "finish_reason": c.get("finish_reason")})
+                if cut:
+                    out_choices = [{"index": 0, "delta": {}, "finish_reason": "content_filter"}]
+                    finish = "content_filter"
+                    ctx.guard["output_blocked_topic"] = {"topic": cut[0], "score": round(cut[1], 3), "stream": True}
+                    router.counters["output_topic_blocked"] += 1
                 chunk = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model_obj.name,
                          "choices": out_choices}
                 if ctx.ttft_client_ms is None:
                     ctx.ttft_client_ms = (time.perf_counter() - ctx.t0) * 1000
                 yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                if cut:
+                    break
             br.success()
             if usage is None:
                 ctx.usage_estimated = True
@@ -653,7 +941,7 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
         finally:
             hl.inflight -= 1
             ctx.upstream_ms += (time.perf_counter() - t_stream) * 1000
-            if ctx.status != 200:  # client gone / upstream broken: close the upstream stream now, don't wait for GC
+            if ctx.status != 200 or cut:  # client gone / upstream broken / cut: close the upstream stream now
                 try:
                     await asyncio.wait_for(gen.aclose(), 2)
                 except BaseException:  # noqa: BLE001  (incl. CancelledError: the original exception still propagates)

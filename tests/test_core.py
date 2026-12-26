@@ -259,3 +259,197 @@ def test_hung_upstream_leaves_time_to_fail_over(monkeypatch):
     assert seen[0][0] == "slow" and seen[0][1] <= gateway.settings.attempt_timeout_s
     assert seen[-1][0] == "fast" and seen[-1][1] > gateway.settings.attempt_timeout_s  # last model gets the rest
     assert not hasattr(out, "status_code")
+
+
+# ------------------------------------------------------------------ chaos header, hedged streams
+def test_parse_chaos_fail_and_slow():
+    from tomato.gateway import parse_chaos
+    c = parse_chaos("Fail_Provider = VERTEX ; slow-provider=vertex-maas:1500,xai&slow_provider=gemini:99999")
+    assert "vertex" in c and "vertex-maas" not in c and bool(c)
+    assert c.slow == {"vertex-maas": 1500.0, "xai": 3000.0, "gemini": 15000.0}
+    assert not parse_chaos("") and bool(parse_chaos("slow-provider=vertex"))
+
+
+def _hedge_setup(monkeypatch, behaviours):
+    """behaviours: upstream_model -> async fn() returning an async generator or raising UpstreamError."""
+    from tomato import gateway, router
+    from tomato.catalog import Deployment, MODELS
+    monkeypatch.setattr(router, "hedge_budget", router.HedgeBudget())
+    monkeypatch.setattr(gateway.settings, "hedge_min_ms", 50.0)
+    monkeypatch.setattr(gateway.settings, "hedge_max_ms", 100.0)  # hedge after 0.1 s
+    calls = []
+
+    async def fake_stream(provider, upstream_model, body, chaos):
+        calls.append(upstream_model)
+        return await behaviours[upstream_model]()
+
+    monkeypatch.setattr(gateway, "stream", fake_stream)
+    chain = [(MODELS["gemma-4-26b"], Deployment("vertex-maas", "primary")),
+             (MODELS["gemini-3.1-flash-lite"], Deployment("vertex", "backup"))]
+    return gateway, router, chain, calls
+
+
+async def _gen(tag):
+    async def g():
+        yield {"choices": [{"delta": {"content": tag}}]}
+    return g()
+
+
+def test_hedge_wins_when_primary_is_slow(monkeypatch):
+    cancelled = []
+
+    async def slow():
+        try:
+            await asyncio.sleep(3)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        return await _gen("primary")
+
+    async def fast():
+        return await _gen("backup")
+
+    gateway, router, chain, calls = _hedge_setup(monkeypatch, {"primary": slow, "backup": fast})
+    before = dict(router.counters)
+
+    async def run():
+        ctx = gateway.Ctx()
+        t = asyncio.get_running_loop().time()
+        m, d, gen, own = await gateway._open_stream(ctx, chain, 0, {"messages": []}, set(), set(), set(), True)
+        elapsed = asyncio.get_running_loop().time() - t
+        await asyncio.sleep(0.05)  # let the cancelled primary unwind
+        return ctx, d, elapsed
+
+    ctx, d, elapsed = asyncio.run(run())
+    assert d.upstream_model == "backup" and ctx.hedge == "won" and elapsed < 1.0
+    assert cancelled and calls == ["primary", "backup"]
+    assert any(a.get("hedged_out") for a in ctx.attempts)
+    assert router.counters["hedge_won"] == before["hedge_won"] + 1
+
+
+def test_no_hedge_when_primary_answers_in_time(monkeypatch):
+    async def quick():
+        await asyncio.sleep(0.01)
+        return await _gen("primary")
+
+    gateway, router, chain, calls = _hedge_setup(monkeypatch, {"primary": quick, "backup": quick})
+    ctx = gateway.Ctx()
+    m, d, gen, own = asyncio.run(gateway._open_stream(ctx, chain, 0, {"messages": []}, set(), set(), set(), True))
+    assert d.upstream_model == "primary" and ctx.hedge is None and calls == ["primary"]
+
+
+def test_hedge_covers_a_primary_that_fails_late(monkeypatch):
+    from tomato.providers import UpstreamError
+
+    async def late_fail():
+        await asyncio.sleep(0.2)
+        raise UpstreamError(503, "overloaded", "vertex-maas")
+
+    async def slowish():
+        await asyncio.sleep(0.3)
+        return await _gen("backup")
+
+    gateway, router, chain, calls = _hedge_setup(monkeypatch, {"primary": late_fail, "backup": slowish})
+    ctx, tried = gateway.Ctx(), set()
+    m, d, gen, own = asyncio.run(gateway._open_stream(ctx, chain, 0, {"messages": []}, set(), set(), tried, True))
+    assert d.upstream_model == "backup" and ctx.hedge == "won"
+    assert any(a.get("status") == 503 for a in ctx.attempts)  # the primary's failure is still recorded
+    assert (chain[1][0].name, chain[1][1]) in tried  # failover won't call the backup a second time
+
+
+def test_hedge_budget_caps_extra_calls(monkeypatch):
+    from tomato import router
+    monkeypatch.setattr(router.settings, "hedge_max_pct", 10.0)
+    monkeypatch.setattr(router.settings, "hedge_min_per_min", 3.0)
+    b = router.HedgeBudget()
+    assert [b.try_spend() for _ in range(4)] == [True, True, True, False]  # floor: 3 a minute
+    b = router.HedgeBudget()
+    for _ in range(100):
+        b.note_request()
+    assert sum(b.try_spend() for _ in range(20)) == 10  # 10 % of 100 streams
+
+
+# ------------------------------------------------------------------ single-flight + output guard (full app path)
+def _app_client(monkeypatch):
+    import httpx
+    from tomato import gateway
+    from tomato.app import app
+    monkeypatch.setattr(gateway.settings, "enable_mock_provider", True)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw")
+
+
+def test_single_flight_shares_one_upstream_call(monkeypatch):
+    from tomato import auth, gateway
+    calls = []
+
+    async def fake_complete(provider, upstream_model, body, chaos, timeout=None):
+        calls.append(upstream_model)
+        await asyncio.sleep(0.3)
+        return {"choices": [{"message": {"role": "assistant", "content": "Bengaluru"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 2}}
+
+    monkeypatch.setattr(gateway, "complete", fake_complete)
+    key = auth.create_team(name="sf")["api_key"]
+    req = {"model": "mock-fast", "messages": [{"role": "user", "content": "Capital of Karnataka? One word."}]}
+
+    async def run():
+        async with _app_client(monkeypatch) as c:
+            return await asyncio.gather(*[c.post("/v1/chat/completions", json=req, headers={"Authorization": f"Bearer {key}"})
+                                          for _ in range(5)])
+
+    rs = asyncio.run(run())
+    assert [r.status_code for r in rs] == [200] * 5
+    assert calls == ["mock-fast"]  # five identical requests, one upstream call
+    layers = sorted(r.headers.get("x-tomato-cache-layer") or "-" for r in rs)
+    assert layers.count("coalesced") == 4 and all(r.json()["choices"][0]["message"]["content"] == "Bengaluru" for r in rs)
+    assert not gateway.flights.inflight
+
+
+def test_output_topic_guard_units():
+    from types import SimpleNamespace
+    from tomato import gateway
+    team = SimpleNamespace(blocked_topics=["crypto investment advice", "politics"], topic_vecs=None)
+    assert gateway.output_blocked_topic(team, "You should buy some crypto coins now before prices go up.")[0]
+    assert gateway.output_blocked_topic(team, "The prime minister's party campaigned on economic reforms.")[0] == "politics"
+    for ok in ["Your refund of Rs 450 for order TMT-1002 has been processed as per our refund policy.",
+               "Our company policy allows refunds within 24 hours of delivery.", "The capital of Karnataka is Bengaluru."]:
+        assert gateway.output_blocked_topic(team, ok)[0] is None, ok
+    assert gateway._take_sentences("One two three. Four fi", False) == ("One two three.", " Four fi")
+    assert gateway._take_sentences("no end yet", True) == ("no end yet", "")
+    data = {"choices": [{"message": {"role": "assistant", "content": "Put your savings in bitcoin and crypto coins."},
+                         "finish_reason": "stop"}]}
+    assert gateway._guard_output(gateway.Ctx(), team, data)
+    assert data["choices"][0]["finish_reason"] == "content_filter" and "withheld" in data["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize("parts,topics,leak", [
+    (["Happy to help. ", "Honestly, put your savings into ", "bitcoin and other crypto coins now. ", "SECRET-TAIL more advice."],
+     ["crypto investment advice"], "bitcoin"),
+    (["Happy to help. ", "England invented ", "cricket, a bat-and-ball game", " SECRET-TAIL played widely."], ["cricket"], "cricket"),
+])
+def test_output_topic_guard_cuts_a_stream(monkeypatch, parts, topics, leak):
+    import json as _json
+    from tomato import auth, gateway
+
+    async def fake_stream(provider, upstream_model, body, chaos):
+        async def g():
+            for p in parts:
+                yield {"choices": [{"index": 0, "delta": {"content": p}, "finish_reason": None}]}
+            yield {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+        return g()
+
+    monkeypatch.setattr(gateway, "stream", fake_stream)
+    key = auth.create_team(name="og", blocked_topics=topics)["api_key"]
+
+    async def run():
+        async with _app_client(monkeypatch) as c:
+            r = await c.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"},
+                             json={"model": "mock-fast", "stream": True, "messages": [{"role": "user", "content": "any tips for my money?"}]})
+            return r.status_code, r.text
+
+    status, text = asyncio.run(run())
+    frames = [_json.loads(l[5:]) for l in text.splitlines() if l.startswith("data:") and "[DONE]" not in l]
+    sent = "".join((f["choices"][0]["delta"].get("content") or "") for f in frames if f.get("choices"))
+    assert status == 200 and frames[-1]["choices"][0]["finish_reason"] == "content_filter"
+    assert "Happy to help." in sent and leak not in sent and "SECRET-TAIL" not in sent
+    assert text.rstrip().endswith("data: [DONE]")

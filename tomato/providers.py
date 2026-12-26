@@ -53,6 +53,27 @@ class UpstreamError(Exception):
         return self.kind != "client"
 
 
+class Chaos(set):
+    """Per-request fault injection parsed from X-Tomato-Chaos.
+
+    Set membership = providers forced to fail (`fail-provider=a,b`), so `p in chaos` keeps its
+    meaning everywhere. `.slow` maps provider -> ms of injected delay before the first byte
+    (`slow-provider=vertex:3000`): a brownout, which is what hedged requests exist for."""
+
+    def __init__(self, fail=(), slow: dict | None = None):
+        super().__init__(fail)
+        self.slow = dict(slow or {})
+
+    def __bool__(self):
+        return len(self) > 0 or bool(self.slow)
+
+
+async def _chaos_delay(provider: str, chaos) -> None:
+    ms = (getattr(chaos, "slow", None) or {}).get(provider)
+    if ms:
+        await asyncio.sleep(ms / 1000)
+
+
 _client: httpx.AsyncClient | None = None
 
 
@@ -226,6 +247,7 @@ def _err_from(provider: str, status: int, text: str, headers) -> UpstreamError:
 async def complete(provider: str, upstream_model: str, body: dict, chaos: set, timeout: float | None = None) -> dict:
     if provider in chaos:
         raise UpstreamError(503, f"chaos: provider {provider} forced to fail", provider, chaos=True)
+    await _chaos_delay(provider, chaos)
     url, headers = await _endpoint(provider)
     try:
         r = await client().post(url, headers=headers, json=build_body(body, upstream_model, False),
@@ -242,6 +264,7 @@ async def stream(provider: str, upstream_model: str, body: dict, chaos: set) -> 
     upstream fails before its first chunk, so the router can fail over invisibly."""
     if provider in chaos:
         raise UpstreamError(503, f"chaos: provider {provider} forced to fail", provider, chaos=True)
+    await _chaos_delay(provider, chaos)
     url, headers = await _endpoint(provider)
     req = client().build_request("POST", url, headers=headers, json=build_body(body, upstream_model, True))
     try:
@@ -279,6 +302,12 @@ async def stream(provider: str, upstream_model: str, body: dict, chaos: set) -> 
     except (httpx.TimeoutException, httpx.TransportError) as e:
         await resp.aclose()
         raise UpstreamError(0, f"transport: {type(e).__name__}", provider)
+    except BaseException:  # cancelled (lost a hedge race, or the client left): free the connection now
+        try:
+            await asyncio.wait_for(resp.aclose(), 2)
+        except BaseException:  # noqa: BLE001
+            pass
+        raise
     if first is None:
         await resp.aclose()
         raise UpstreamError(502, "upstream closed stream without data", provider)

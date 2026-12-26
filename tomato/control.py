@@ -82,6 +82,8 @@ async def metrics():
             lines.append(f'tomato_breaker_open{{provider="{p}"}} {int(s["state"] != "closed")}')
             lines.append(f'tomato_provider_error_rate{{provider="{p}"}} {s["error_rate_30s"]}')
     lines.append(f"tomato_vertex_spend_usd {router.spend_cap.usd:.6f}")
+    for k, v in router.counters.items():  # hedging, single-flight, output guard
+        lines.append(f"tomato_{k}_total {v}")
     return "\n".join(lines) + "\n"
 
 
@@ -273,7 +275,7 @@ def dashboard_data(minutes: int = 60, team_id: str | None = None) -> dict:
         "cache_hit_rate": round(sum(1 for r in cache_rows if r["cache"].startswith("hit")) / len(cache_rows), 4) if cache_rows else 0,
         "by_team": teams, "by_provider": by_provider, "series": series,
         "cache_stats": cache.stats.snapshot(team_id),
-        "trace_pipeline": traces.metrics, "router": router.status(),
+        "trace_pipeline": traces.metrics, "router": router.status(), "gateway_counters": dict(router.counters),
     }
 
 

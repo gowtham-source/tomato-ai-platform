@@ -10,6 +10,9 @@ Health is tracked per *deployment* (provider, upstream_model):
     Chaos-injected failures never touch breaker state (per-request test hook only).
   - Panic mode: if every candidate's breaker is open, try them anyway (least recently failed first)
     rather than return a guaranteed 503.
+  - Hedging (streams): each deployment keeps its last 64 TTFTs; if the primary has no first token by
+    ~its p95 (<= 3x median, clamped to HEDGE_MIN_MS..HEDGE_MAX_MS), one backup on another provider
+    races it. HedgeBudget caps the extra calls at HEDGE_MAX_PCT % of streams.
 Retries: full-jitter backoff (base 100ms, cap 1.5s), at most 1 retry on the same deployment,
 then fail over; Retry-After > 2s skips straight to failover. A per-provider retry budget caps
 retries at 20% of recent traffic (min 10/s) so retries can't amplify an outage.
@@ -35,6 +38,11 @@ class DeployHealth:
     last: float = field(default_factory=time.monotonic)
     inflight: int = 0
     cooldown_until: float = 0.0  # per-deployment 429 cooldown (quota is per model, not per provider)
+    ttft: deque = field(default_factory=lambda: deque(maxlen=64))  # recent stream TTFTs (ms), for hedging
+
+    def observe_ttft(self, ttft_ms: float) -> None:
+        self.ttft.append(ttft_ms)
+        self.observe(ttft_ms)
 
     def rate_limited(self, retry_after: float | None) -> None:
         self.cooldown_until = time.monotonic() + min(max(retry_after or 0.0, 5.0), 60.0)
@@ -167,9 +175,37 @@ class RetryBudget:
         return False
 
 
+class HedgeBudget:
+    """Hedges may add at most HEDGE_MAX_PCT % extra upstream calls over a rolling 60 s window
+    (floor: HEDGE_MIN_PER_MIN, so a quiet gateway can still hedge)."""
+
+    def __init__(self):
+        self.reqs: deque = deque()
+        self.hedges: deque = deque()
+
+    def _trim(self, now):
+        for dq in (self.reqs, self.hedges):
+            while dq and now - dq[0] > 60:
+                dq.popleft()
+
+    def note_request(self):
+        self.reqs.append(time.monotonic())
+
+    def try_spend(self) -> bool:
+        now = time.monotonic()
+        self._trim(now)
+        if len(self.hedges) < max(settings.hedge_min_per_min, settings.hedge_max_pct / 100 * len(self.reqs)):
+            self.hedges.append(now)
+            return True
+        return False
+
+
 health: dict[Deployment, DeployHealth] = {}
 breakers: dict[str, Breaker] = {p: Breaker(p) for p in catalog.ALL_PROVIDERS}
 retry_budgets: dict[str, RetryBudget] = {p: RetryBudget() for p in catalog.ALL_PROVIDERS}
+hedge_budget = HedgeBudget()
+counters = {"hedge_fired": 0, "hedge_won": 0, "hedge_lost": 0, "hedge_failed": 0, "hedge_budget_denied": 0,
+            "coalesced": 0, "output_topic_blocked": 0}
 
 
 def h(dep: Deployment, model: Model) -> DeployHealth:
@@ -177,6 +213,41 @@ def h(dep: Deployment, model: Model) -> DeployHealth:
     if x is None:
         x = health[dep] = DeployHealth(model.prior_ttft_ms)
     return x
+
+
+def hedge_delay_s(dep: Deployment, model: Model) -> float:
+    """When to fire the backup: about the primary's p95 TTFT, but at most 3x its median (so a
+    heavy tail can't push hedging out of reach), clamped to [HEDGE_MIN_MS, HEDGE_MAX_MS].
+    Until 8 samples exist, 2x the model's prior TTFT."""
+    s = sorted(h(dep, model).ttft)
+    if len(s) >= 8:
+        base = min(s[min(len(s) - 1, int(0.95 * len(s)))], 3 * s[len(s) // 2])
+    else:
+        base = 2 * model.prior_ttft_ms
+    return min(max(base, settings.hedge_min_ms), settings.hedge_max_ms) / 1000
+
+
+def hedge_target(chain, idx: int, rejected: set, tried: set, chaos) -> tuple[Model, Deployment] | None:
+    """Backup for chain[idx]: among the next few candidates on a *different* provider whose breaker
+    is closed and not in a 429 cooldown, the one with the best Peak-EWMA score."""
+    d0 = chain[idx][1]
+    now = time.monotonic()
+    best, seen = None, 0
+    for m, d in chain[idx + 1:]:
+        if d.provider == d0.provider or m.name in rejected or (m.name, d) in tried or d.provider in chaos:
+            continue
+        seen += 1
+        if seen > 4:
+            break
+        b = breakers[d.provider]
+        if b.state != Breaker.CLOSED or now < b.hard_disabled_until or not spend_cap.allowed(d.provider):
+            continue
+        x = h(d, m)
+        if x.cooling():
+            continue
+        if best is None or x.score() < best[0]:
+            best = (x.score(), m, d)
+    return (best[1], best[2]) if best else None
 
 
 # ---------------------------------------------------------------- Vertex spend cap

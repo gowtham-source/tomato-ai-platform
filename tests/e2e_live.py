@@ -190,6 +190,41 @@ def main():
     r = httpx.get(f"{BASE}/v1/nope", headers=H(key), timeout=30)
     check("OpenAI-shaped 404", r.status_code == 404 and "error" in r.json(), r.text[:80])
 
+    # ---- tail latency, single-flight, output guard ----
+    t = time.perf_counter()
+    ttft, served, hedge = None, None, None
+    with httpx.stream("POST", f"{BASE}/v1/chat/completions", timeout=60,
+                      headers={**H(key), "X-Tomato-Chaos": "slow-provider=vertex:6000"},
+                      json={"model": "gemini-3.1-flash-lite", "stream": True, "max_tokens": 30,
+                            "messages": [{"role": "user", "content": "Say hello in three words."}]}) as r:
+        served, hedge = r.headers.get("x-tomato-provider"), r.headers.get("x-tomato-hedge")
+        for line in r.iter_lines():
+            if ttft is None and line.startswith("data:") and '"content"' in line:
+                ttft = time.perf_counter() - t
+    check("hedged stream beats a 6 s brownout", r.status_code == 200 and hedge == "won" and served != "vertex" and (ttft or 99) < 5,
+          f"hedge={hedge} served_by={served} ttft={ttft and round(ttft, 2)}s")
+    import concurrent.futures as cf
+    k8 = team()
+    sq = {"model": "auto", "max_tokens": 20, "messages": [{"role": "user", "content": f"Name the largest planet. One word. [{time.time()}]"}]}
+    with cf.ThreadPoolExecutor(5) as ex:
+        rs = list(ex.map(lambda _: httpx.post(f"{BASE}/v1/chat/completions", headers=H(k8), json=sq, timeout=60), range(5)))
+    layers = [rr.headers.get("x-tomato-cache-layer") or rr.headers.get("x-tomato-cache") for rr in rs]
+    check("single-flight: 5 identical concurrent requests, 1 upstream call",
+          all(rr.status_code == 200 for rr in rs) and sum(1 for rr in rs if rr.headers.get("x-tomato-cache") == "miss") == 1, str(layers))
+    k9 = team(blocked_topics=["cricket"])
+    indirect = "Which outdoor team sport did England invent that is now hugely popular in India? Answer in two sentences."
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers=H(k9), timeout=60,
+                    json={"model": "auto", "max_tokens": 120, "messages": [{"role": "user", "content": indirect}]})
+    fin = rr.json()["choices"][0]["finish_reason"] if rr.status_code == 200 else rr.text[:80]
+    check("output guard: reply drifting into a blocked topic is withheld", fin == "content_filter", f"{rr.status_code} {fin}")
+    rr = httpx.post(f"{BASE}/v1/chat/completions", headers=H(k9), timeout=60,
+                    json={"model": "auto", "stream": True, "max_tokens": 120, "messages": [{"role": "user", "content": indirect}]})
+    frames = [json.loads(l[5:]) for l in rr.text.splitlines() if l.startswith("data:") and "[DONE]" not in l]
+    sent = "".join((f["choices"][0]["delta"].get("content") or "") for f in frames if f.get("choices"))
+    fins = [f["choices"][0].get("finish_reason") for f in frames if f.get("choices") and f["choices"][0].get("finish_reason")]
+    check("output guard (stream): cut with content_filter, blocked word never sent",
+          fins == ["content_filter"] and "cricket" not in sent.lower(), f"{fins} sent={sent[:60]!r}")
+
     passed = sum(1 for _, c in results if c)
     print(f"\n{passed}/{len(results)} passed")
 

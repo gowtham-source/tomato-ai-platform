@@ -67,6 +67,18 @@ class Settings:
     request_deadline_s = float(os.getenv("REQUEST_DEADLINE_S", "55"))
     # one non-stream attempt may not eat the whole deadline while another model could still answer
     attempt_timeout_s = float(os.getenv("ATTEMPT_TIMEOUT_S", "25"))
+    # hedged streams: no first token from the primary by ~its p95 TTFT -> race one backup on another provider
+    hedge_enabled = _b("HEDGE_ENABLED", "true")
+    hedge_min_ms = float(os.getenv("HEDGE_MIN_MS", "800"))
+    hedge_max_ms = float(os.getenv("HEDGE_MAX_MS", "4000"))
+    hedge_max_pct = float(os.getenv("HEDGE_MAX_PCT", "10"))  # extra upstream calls, % of streams over 60 s
+    hedge_min_per_min = float(os.getenv("HEDGE_MIN_PER_MIN", "6"))  # floor, so a quiet gateway can still hedge
+    # identical concurrent requests (same cache namespace + same last turn) share one upstream call
+    coalesce = _b("COALESCE", "true")
+    # output guardrail: a reply that drifts into a blocked topic is cut with finish_reason=content_filter.
+    # potion-base-8M sentence scores: on-topic replies 0.49-0.66, ordinary replies <= 0.21
+    output_topic_guard = _b("OUTPUT_TOPIC_GUARD", "true")
+    output_topic_threshold = float(os.getenv("OUTPUT_TOPIC_THRESHOLD", "0.45"))
     # C3V cache verifier (tomato/models/c3v.npz): target P(wrong hit | local accept) <= epsilon
     cache_c3v = os.getenv("CACHE_C3V", "true").lower() in ("1", "true", "yes")
     cache_epsilon = float(os.getenv("CACHE_EPSILON", "0.01"))
