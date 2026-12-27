@@ -211,7 +211,7 @@ How we looked:
 
 Where the time goes, biggest first:
 1. **The provider.** Time to first token is 300–950 ms on Vertex, more for thinking models. Hedging (Part A) already caps the slow tail.
-2. **The network.** A new TCP+TLS connection to Vertex cost about 370 ms from India. India → Render (Oregon) adds about 300 ms per request, which is a hosting choice.
+2. **The network.** A new TCP+TLS connection to Vertex cost about 370 ms from India and about 66 ms from Render (Oregon). India → Render adds about 400 ms per request, which is a hosting choice.
 3. **gemini-embedding calls on the request path,** 200–700 ms each: cache verification and the Hindi topic check.
 4. **Gateway CPU:** 1–30 ms, depending on prompt length and stream length.
 5. **Cold starts** on the free tier (about 60 s after idle). That's a hosting limit; the Starter plan removes it.
@@ -231,6 +231,13 @@ Where the time goes, biggest first:
 - **Proof:**
   - Mock upstream: 30 streams → **1 connect** (was 30); 30 cancelled streams leave nothing in the pool.
   - Real Vertex from India, 16 sequential streams: **1 connect** (was 16); TTFT p50 **963 ms** (was 1334 ms).
+  - Live on Render (Oregon), paired at the same time: upstream TTFT p50 **461 ms** on a reused connection vs 527 ms
+    after 95 s idle, when a new connection is needed, as the old code needed for every stream. That's **about 66 ms per
+    stream** there (mean 85 ms; 12 vs 6 requests). Google is close to Oregon, so the handshake is cheaper than from India.
+  - What a user in India sees on Render, from the gateway's own traces: client TTFT about 850 ms = about 410 ms
+    India ↔ Oregon network + about 460 ms Vertex TTFT + **2.4 ms** gateway overhead (p50). An unpaired before/after
+    from India (p50 about 790 ms before, 850–920 ms after, 15 streams each) moved with provider and network drift,
+    not with the code: the gateway's share is 2.4 ms either way.
   - `test_upstream_stream_drains_to_eof_then_releases_connection`.
 
 ### D2. Cache verification paid for a network embedding whose answer was already known

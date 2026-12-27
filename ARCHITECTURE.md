@@ -112,7 +112,7 @@ Nothing in the platform needs a GPU.
 [FINDINGS.md, Part D](docs/FINDINGS.md#part-d-latency-where-the-time-goes-and-what-we-cut-without-a-trade-off)):
 - Upstream connections are reused: after `[DONE]` the body is read to the end off the hot path, and idle
   connections live 90 s. 16 sequential Vertex streams from India: 1 TCP+TLS connect instead of 16, TTFT p50
-  963 ms instead of 1334 ms.
+  963 ms instead of 1334 ms. On Render (Oregon, close to Google) the saving is about 66 ms per stream.
 - Below the C3V veto, the cache no longer asks gemini-embedding a question whose answer can't change the
   decision (about two thirds of verify calls, 200–700 ms each).
 - gemini-embedding vectors are memoised (LRU, 4,096) and a team's topic vectors are computed before its first

@@ -69,7 +69,7 @@ No password is needed anywhere: the demo runs with `ADMIN_AUTH=false`.
 | G3 | Shadow traffic + comparison report | ✅ live |
 | Bonus | MCP server · A/B routing · Hindi PII | ✅ all three |
 | Extra | Hedged streams · single-flight for identical requests · output topic guard | ✅ live, each with a live check |
-| Latency | Upstream connections reused (−370 ms TTFT per stream from India), network verify skipped when it can't change the answer, embeddings memoised, settle/flush/token refresh/trace redaction off the request path, 2× less CPU on long guarded streams; every change verified to alter no decision | ✅ [FINDINGS.md, Part D](docs/FINDINGS.md#part-d-latency-where-the-time-goes-and-what-we-cut-without-a-trade-off) |
+| Latency | Upstream connections reused (−66 ms TTFT per stream on Render, −370 ms with the gateway in India), network verify skipped when it can't change the answer, embeddings memoised, settle/flush/token refresh/trace redaction off the request path, 2× less CPU on long guarded streams; every change verified to alter no decision | ✅ [FINDINGS.md, Part D](docs/FINDINGS.md#part-d-latency-where-the-time-goes-and-what-we-cut-without-a-trade-off) |
 | Hardening | Weak-spot audit: 23 confirmed findings (budget limiter, breaker probes, guardrail bypasses, PII formats, …), each traced to its root cause and fixed with a regression test | ✅ [docs/FINDINGS.md](docs/FINDINGS.md) |
 | Arch | Multiple services | 🟡 split roles and trace worker built; the demo runs one container + Redis |
 | Providers | ≥ 2 real providers | 🟡 Vertex Gemini + Vertex MaaS (Google, OpenAI, xAI models); native xAI and AI Studio adapters wait on credits |
