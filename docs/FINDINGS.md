@@ -4,14 +4,15 @@ Every entry follows the same path, from the first hint back to the root cause:
 **hint** (what we saw) → **backtrack** (how we followed it to the cause) → **fix** → **proof** (the test or
 measurement that now guards it).
 
-Three sources of findings:
+Four sources of findings:
 - **Part A:** building the previous feature commit (`2da0f8d`: hedged streams, single-flight, output topic guard).
 - **Part B:** a weak-spot audit of the whole gateway, run at `dd62e0a`.
   - An independent agent read every hot-path file and wrote an offline repro script for each suspicion. A few were confirmed live on Render, with throwaway teams and fewer than 40 requests.
   - 23 findings were confirmed. Each one was re-run against the fixed code.
 - **Part C:** error analysis of the C3V cache verifier on held-out data, which drove a new edge-case dataset and a retrain.
+- **Part D:** a latency hunt: where a request's time actually goes, and only the cuts that change no decision.
 
-Tests: 79 offline unit tests (was 40), 37 live contract checks (was 33), all passing locally.
+Tests: 85 offline unit tests (was 40), 37 live contract checks (was 33), all passing locally.
 
 ---
 
@@ -195,3 +196,98 @@ The fix and the proof:
 - **Paid for:** about 2 points fewer true hits on the original pairs, and public PAWS AUC 0.741 → 0.674 (domain data weighted 10×). Both are reported in the research write-up.
 - **Guarded by:** the live suite (semantic hit still served, Kerala ≠ Karnataka still missed) and the unit tests.
 - **On the Hub:** [model](https://huggingface.co/Gowtham25/tomato-c3v) and [dataset](https://huggingface.co/datasets/Gowtham25/tomato-cache-equivalence).
+---
+
+## Part D: latency, where the time goes and what we cut without a trade-off
+
+Rule for this part: a change ships only if it makes **no decision different**. Same routing, same cache answers,
+same redactions, same topic blocks. Anything that trades accuracy or safety for speed is listed under "not done".
+
+How we looked:
+- a per-stage timer around every step of the request path, plus a CPU profile of 50 concurrent streams;
+- TCP connect counters on the shared HTTP client;
+- an in-process benchmark (instant fake upstream, so only gateway time counts), run twice before and twice after;
+- real Vertex calls, from India, for the network items.
+
+Where the time goes, biggest first:
+1. **The provider.** Time to first token is 300–950 ms on Vertex, more for thinking models. Hedging (Part A) already caps the slow tail.
+2. **The network.** A new TCP+TLS connection to Vertex cost about 370 ms from India. India → Render (Oregon) adds about 300 ms per request, which is a hosting choice.
+3. **gemini-embedding calls on the request path,** 200–700 ms each: cache verification and the Hindi topic check.
+4. **Gateway CPU:** 1–30 ms, depending on prompt length and stream length.
+5. **Cold starts** on the free tier (about 60 s after idle). That's a hosting limit; the Starter plan removes it.
+
+### D1. Every streamed request opened a new TCP+TLS connection
+
+- **Hint:** sequential streams to the same provider were each about 370 ms slower to the first token than the first request on a warm client should allow.
+- **Backtrack:**
+  - Counting TCP connects showed 30 streams → **30 connects**.
+  - `UpstreamStream` closed the response as soon as it saw `[DONE]`, before reading the end of the HTTP body.
+  - httpcore throws away a connection whose response wasn't read to the end.
+  - Separately, httpx's default keep-alive (5 s) dropped idle connections during any quiet moment.
+- **Fix:**
+  - After `[DONE]`, the rest of the body is read in a background task (at most 2 s), then the response is closed, so the connection goes back to the pool.
+  - Idle connections are kept for 90 s.
+  - A stream the client abandons is still closed straight away, so nothing leaks.
+- **Proof:**
+  - Mock upstream: 30 streams → **1 connect** (was 30); 30 cancelled streams leave nothing in the pool.
+  - Real Vertex from India, 16 sequential streams: **1 connect** (was 16); TTFT p50 **963 ms** (was 1334 ms).
+  - `test_upstream_stream_drains_to_eof_then_releases_connection`.
+
+### D2. Cache verification paid for a network embedding whose answer was already known
+
+- **Hint:** semantic-cache near-misses still took 200–700 ms.
+- **Backtrack:**
+  - When C3V's decision was "escalate", `lookup` always called gemini-embedding.
+  - Then, if the C3V score was under the veto (0.65), it refused the hit anyway, whatever the embedding said.
+  - With C3V v2, **68.5%** of escalated held-out candidates fell in this case (72.4% with v1; 66.2% on v1's full 10,277-pair corpus).
+- **Fix:** under the veto, decide locally and skip the call (layer `l2_c3v_veto`, counter `verify_skipped`).
+- **Proof:**
+  - 0 decision changes on the corpus when the embedding works.
+  - When the embedding fails, the old code fell back to a static-similarity threshold that could accept a pair C3V had vetoed. The new code refuses it, which is the safer answer.
+  - `test_c3v_veto_skips_the_network_verify`.
+
+### D3. The same text was embedded over the network more than once
+
+- **Backtrack:**
+  - The Hindi topic check and repeated prompts sent the same strings to gemini-embedding again.
+  - A team's topic list was embedded on its first non-Latin request, so that request paid two calls in a row.
+- **Fix:**
+  - An LRU of 4,096 vectors (about 12 MB): only texts not already cached go over the network.
+  - A team's topic vectors are computed in the background on its first request.
+- **Proof:** `test_mrl_embeddings_are_memoised`: a second batch sends only the one new text. Vectors are identical.
+
+### D4. Gateway CPU on the hot path
+
+- **Backtrack:** the profile showed regex passes that could never match, one regex compiled per topic per chunk, `json.dumps` per SSE chunk, and trace redaction run before the response went out.
+- **Fix:**
+  - **PII:** a pattern runs only if the text has the minimum it needs to match: an `@` for email and UPI; 4, 10 or 12 digits for PAN, phone or Aadhaar; 6 number words for spelled-out phones.
+  - **Topic keywords:** a cached plan per topic list, memoised stems, and `str.find` with the same word-boundary rule. The leetspeak pass runs only when the text has a digit, `@` or `$`.
+  - **Non-Latin and script detection:** a regex prefilter instead of a Python loop over every character.
+  - **orjson** for SSE frames, upstream SSE parsing and JSON deep copies (same JSON).
+  - **Trace output redaction** moved into the trace emitter, which runs after the response is sent. Raw text never leaves the process; the emitter redacts it before writing to SQLite or Redis.
+- **Proof:**
+  - **0 mismatches** between old and new on 54,057 strings: redaction, normalisation and keyword hits across 4 topic lists, including random PII-shaped strings.
+  - In-process benchmark, p50 (mean of 2 runs, before → after):
+
+| scenario | before | after |
+|---|---|---|
+| stream, 300 chunks, output guard on | 32.4 ms | **15.4 ms** |
+| 6.6 KB prompt, team with blocked topics | 8.3 ms | **5.1 ms** |
+| stream, 20 chunks | 1.52 ms | **1.11 ms** |
+| non-stream / L1 hit / cache miss | 0.78 / 0.91 / 1.07 ms | 0.75 / 0.85 / 0.93 ms |
+
+### D5–D8. Smaller items
+
+| # | Backtrack | Fix | Proof |
+|---|---|---|---|
+| D5 | Non-stream responses and cache hits waited for the limiter's settle (a Redis round trip) before returning. | Settle runs in the background. Until it lands, the larger reservation still counts, so the budget can only be stricter for those few ms, never overspent. | Budget tests unchanged and passing (`test_budget_never_overshoots_under_concurrency`). |
+| D6 | `SpendCap.flush` made blocking Redis calls (2 s socket timeout) on the event loop every 5 Vertex calls: a slow Redis froze every request. | The Redis write runs in a thread, under a lock so an older total never overwrites a newer one. Shutdown flushes inline. | `test_spend_cap_flush_never_blocks_the_event_loop`: two flushes against a Redis that takes 0.3 s per call return in under 0.1 s, and the stored total is the newer one. |
+| D7 | In the last 5 minutes of a Vertex token's life, every request waited for the refresh (100–300 ms). | Keep serving the valid token while one background refresh runs. Only a token under 60 s from expiry blocks. | Code path. |
+| D8 | Each cache lookup rebuilt its similarity matrix from a Python list (`np.stack` over every live entry). | Per-namespace, per-slot-signature matrix, rebuilt only after a write. Expired rows are masked out, so the same rows in the same order. | 5,000 entries: **0.47 → 0.04 ms** per lookup. `test_cache_slot_index_survives_eviction_and_expiry`. |
+
+### Not done, because each one is a trade-off
+
+- **Running the Hindi topic check in parallel with the upstream call.** Faster, but blocked text would reach the provider before the gate decides.
+- **Serving before the startup provider probe finishes.** Faster boot, but the first requests could route to a provider that's down (an xAI key without credits, for example).
+- **A local multilingual model instead of gemini-embedding for Hindi topics.** Removes the network call, but the local static model scored near chance on our Hindi topic set (AUC 0.52).
+- **Moving the deployment to an Indian region.** Saves about 300 ms per request for Indian users, but it's a hosting decision, not a code change.

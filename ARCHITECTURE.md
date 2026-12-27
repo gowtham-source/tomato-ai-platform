@@ -105,6 +105,19 @@ Nothing in the platform needs a GPU.
 | Gateway overhead on Render free tier (0.1 CPU), live `X-Tomato-Overhead-Ms` | 4–11 ms |
 | Output topic guard, laptop: keyword check per streamed chunk · per finished sentence (keywords + static cosine) | p50 0.11 ms · 0.27 ms |
 | Hedging and single-flight bookkeeping (one task, one dict lookup) | microseconds |
+| Gateway CPU, in-process benchmark, laptop: stream of 300 chunks with the output guard · 6.6 KB prompt with blocked topics | 15.4 ms (was 32.4) · 5.1 ms (was 8.3) |
+| Cache lookup with 5,000 entries in one namespace (per-slot matrix index) | 0.04 ms (was 0.47) |
+
+**Network work on the request path, and what removed it** (each change makes no decision different; details in
+[FINDINGS.md, Part D](docs/FINDINGS.md#part-d-latency-where-the-time-goes-and-what-we-cut-without-a-trade-off)):
+- Upstream connections are reused: after `[DONE]` the body is read to the end off the hot path, and idle
+  connections live 90 s. 16 sequential Vertex streams from India: 1 TCP+TLS connect instead of 16, TTFT p50
+  963 ms instead of 1334 ms.
+- Below the C3V veto, the cache no longer asks gemini-embedding a question whose answer can't change the
+  decision (about two thirds of verify calls, 200–700 ms each).
+- gemini-embedding vectors are memoised (LRU, 4,096) and a team's topic vectors are computed before its first
+  Hindi request needs them.
+- Settlement, spend-cap persistence, Vertex token refresh and trace-output redaction run off the request path.
 
 Response time as users feel it is dominated by the provider, not the gateway. A thinking model at default effort
 took 3.5–7.8 s; the reasoning-effort governor (`low`) brought gemini-3.8-flash to about 1.9 s. Free-tier cold starts

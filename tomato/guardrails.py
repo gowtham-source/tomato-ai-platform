@@ -9,6 +9,7 @@ Aadhaar matches are checked with the Verhoeff checksum, so random 12-digit numbe
 (order IDs, 91-prefixed phone numbers) aren't redacted by mistake. Devanagari digits (०-९)
 are normalised first, so Hindi text is covered too.
 """
+import functools
 import json
 import re
 import unicodedata
@@ -83,6 +84,19 @@ KINDS = ("PHONE", "EMAIL", "AADHAAR", "PAN", "UPI", "CARD")
 PLACEHOLDER = re.compile(r"<(PHONE|EMAIL|AADHAAR|PAN|UPI|CARD)_(\d+)>")
 
 
+_OBF_MARK = re.compile(r"\[at\]|\(at\)|\{at\}|\sat\s", re.IGNORECASE)
+_ASCII_WORDS = re.compile(r"[A-Za-z]+")
+_DW_ASCII = {k for k in _DW if k.isascii()}
+
+
+def _ndig(t: str) -> int:
+    return sum(t.count(d) for d in "0123456789")
+
+
+def _n_number_words(t: str) -> int:
+    return sum(1 for w in _ASCII_WORDS.findall(t) if w.lower() in _DW_ASCII)
+
+
 def luhn_ok(num: str) -> bool:
     total, alt = 0, False
     for ch in reversed(num):
@@ -112,9 +126,17 @@ class Redactor:
         if not text:
             return text
         text = norm_digits(_ZW.sub("", text))
-        text = EMAIL.sub(lambda m: self._ph("EMAIL", m.group(0)), text)
-        text = EMAIL_OBF.sub(lambda m: self._ph("EMAIL", m.group(0)), text)
-        text = UPI.sub(lambda m: self._ph("UPI", m.group(0)), text)
+        # cheap exact prefilters: a pattern is only run when the text holds the minimum it needs to match
+        # (an @, an obfuscation marker, enough digits, enough number words); same output, far less regex work
+        if "@" in text or "\uff20" in text:
+            text = EMAIL.sub(lambda m: self._ph("EMAIL", m.group(0)), text)
+        if _OBF_MARK.search(text):
+            text = EMAIL_OBF.sub(lambda m: self._ph("EMAIL", m.group(0)), text)
+        if "@" in text:
+            text = UPI.sub(lambda m: self._ph("UPI", m.group(0)), text)
+        nd = _ndig(text)
+        if nd < 4 and (text.isascii() and _n_number_words(text) < 6):
+            return text  # nothing below can match: PAN needs 4 digits, phone 10, Aadhaar 12, spelled 6 words
 
         def _long(m):
             d = re.sub(r"\D", "", m.group(0))
@@ -124,7 +146,8 @@ class Redactor:
                 return self._ph("CARD", m.group(0))
             return m.group(0)
 
-        text = LONGNUM.sub(_long, text)
+        if nd >= 13:
+            text = LONGNUM.sub(_long, text)
         def _grouped(m):
             # classic 4-4-4 with space/hyphen/dot: always Aadhaar. Looser separators (slash, dashes, wide gaps)
             # also appear in invoice/date-like IDs, so those need the checksum or an Aadhaar keyword nearby
@@ -134,7 +157,8 @@ class Redactor:
                 return self._ph("AADHAAR", m.group(0))
             return m.group(0)
 
-        text = AADHAAR_GROUPED.sub(_grouped, text)
+        if nd >= 12:
+            text = AADHAAR_GROUPED.sub(_grouped, text)
 
         def _bare(m):
             d = m.group(0)
@@ -142,9 +166,12 @@ class Redactor:
                 return self._ph("AADHAAR", d)
             return d
 
-        text = AADHAAR_BARE.sub(_bare, text)
-        text = PAN.sub(lambda m: self._ph("PAN", m.group(0)), text)
-        text = PHONE.sub(lambda m: self._ph("PHONE", m.group(0)), text)
+        if nd >= 12:
+            text = AADHAAR_BARE.sub(_bare, text)
+        if nd >= 4:
+            text = PAN.sub(lambda m: self._ph("PAN", m.group(0)), text)
+        if nd >= 10:
+            text = PHONE.sub(lambda m: self._ph("PHONE", m.group(0)), text)
 
         def _spelled(m):
             d, rep = "", 1
@@ -157,7 +184,8 @@ class Redactor:
             ok = (len(d) == 10 and d[0] in "6789") or (len(d) == 12 and d.startswith("91") and d[2] in "6789")
             return self._ph("PHONE", m.group(0)) if ok else m.group(0)
 
-        text = SPELLED.sub(_spelled, text)
+        if not text.isascii() or _n_number_words(text) >= 6:
+            text = SPELLED.sub(_spelled, text)
         return text
 
     @property
@@ -238,6 +266,7 @@ _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 _STOP = {"a", "an", "the", "of", "and", "or", "to", "in", "on", "for", "about", "with", "is", "are"}
 
 
+@functools.lru_cache(maxsize=65536)
 def _stem(w: str) -> str:
     w = w.lower()
     if len(w) > 4 and w.endswith("ies"):
@@ -257,24 +286,49 @@ def topic_normalise(text: str) -> str:
     spaced/dotted letters (c.r.y.p.t.o), and leetspeak inside alphanumeric words (cr1pt0)."""
     t = _ZW.sub("", unicodedata.normalize("NFKC", text or ""))
     t = _SPACED.sub(lambda m: re.sub(r"[\s.\-_*]", "", m.group(0)), t)
-    t = re.sub(r"[A-Za-z]*[0-9@$][A-Za-z0-9@$]*",
-               lambda m: m.group(0).translate(_LEET) if re.search(r"[A-Za-z]", m.group(0)) else m.group(0), t)
+    if _LEET_ANY.search(t):  # the leet pattern needs one of 0-9 @ $ to match at all
+        t = _LEET_RX.sub(lambda m: m.group(0).translate(_LEET) if _HAS_LETTER.search(m.group(0)) else m.group(0), t)
     return t
+
+
+_LEET_ANY = re.compile(r"[0-9@$]")
+_LEET_RX = re.compile(r"[A-Za-z]*[0-9@$][A-Za-z0-9@$]*")
+_HAS_LETTER = re.compile(r"[A-Za-z]")
+
+
+@functools.lru_cache(maxsize=1024)
+def _topic_plan(topics: tuple) -> list:
+    out = []
+    for t in topics:
+        tl = t.lower().strip()
+        if tl:
+            out.append((t, tl, [_stem(w) for w in _WORD.findall(tl) if w.lower() not in _STOP]))
+    return out
+
+
+def _phrase_at_boundary(low: str, tl: str) -> bool:
+    """Same as re.search(rf"(?<![^\\W_]){re.escape(tl)}(?![^\\W_])", low): str.isalnum is exactly [^\\W_]."""
+    i, n = low.find(tl), len(tl)
+    while i != -1:
+        j = i + n
+        if (i == 0 or not low[i - 1].isalnum()) and (j >= len(low) or not low[j].isalnum()):
+            return True
+        i = low.find(tl, i + 1)
+    return False
 
 
 def keyword_topic_hit(text: str, topics: list[str]) -> str | None:
     text = topic_normalise(text)
-    words = {_stem(w) for w in _WORD.findall(text)}
+    words = None
     low = text.lower()
-    for t in topics:
-        tl = t.lower().strip()
-        if not tl:
-            continue
-        if re.search(rf"(?<![^\W_]){re.escape(tl)}(?![^\W_])", low):
+    for t, tl, tw in _topic_plan(tuple(topics)):
+        if _phrase_at_boundary(low, tl):
             return t
-        tw = [_stem(w) for w in _WORD.findall(tl) if w.lower() not in _STOP]
-        if tw and all(w in words for w in tw):
-            return t
+        if tw:
+            if words is None:
+                words = {_stem(w) for w in set(_WORD.findall(text))}
+            if all(w in words for w in tw):
+                return t
     return None
 
 

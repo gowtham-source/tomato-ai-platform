@@ -54,7 +54,7 @@ async def lifespan(app: FastAPI):
             pass
     await traces.drain()
     from .router import spend_cap
-    spend_cap.flush()
+    spend_cap.flush(inline=True)
     task.cancel()
 
 

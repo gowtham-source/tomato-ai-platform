@@ -36,6 +36,27 @@ from .guardrails import (Redactor, StreamRestorer, keyword_topic_hit, message_te
 from .limits import estimate_micro_inr, limiter, reserve_out_tokens
 from .providers import Chaos, UpstreamError, complete, stream, thought_sigs
 
+try:  # SSE frames and JSON deep copies: same JSON, ~4x less CPU per chunk than json.dumps
+    import orjson
+
+    def _sse(obj) -> str:
+        try:
+            return orjson.dumps(obj).decode()
+        except TypeError:  # orjson refuses non-str keys and >64-bit ints; json doesn't
+            return json.dumps(obj, ensure_ascii=False)
+
+    def _jcopy(obj):
+        try:
+            return orjson.loads(orjson.dumps(obj))
+        except (TypeError, ValueError):
+            return json.loads(json.dumps(obj))
+except ImportError:  # pragma: no cover
+    def _sse(obj) -> str:
+        return json.dumps(obj, ensure_ascii=False)
+
+    def _jcopy(obj):
+        return json.loads(json.dumps(obj))
+
 api = APIRouter()
 TOPIC_THRESHOLD = 0.42  # calibrated on potion-base-8M: on-topic 0.46-0.55, off-topic ~-0.05
 # potion is English-only; non-Latin-script text (Hindi etc.) is checked with multilingual gemini-embedding.
@@ -248,8 +269,18 @@ def blocked_topic(team: auth.TeamCfg, texts: list[str]) -> tuple[str | None, flo
     return (team.blocked_topics[j], best) if best >= TOPIC_THRESHOLD else (None, best)
 
 
+_ABOVE_LATIN = re.compile(r"[\u0250-\U0010FFFF]")
+
+
 def _non_latin(text: str) -> bool:
-    return any(ch.isalpha() and ord(ch) > 0x24F for ch in text)
+    return any(ch.isalpha() for ch in _ABOVE_LATIN.findall(text))  # regex finds the candidates, C-speed
+
+
+async def _warm_topic_mrl(team: auth.TeamCfg) -> None:
+    """Multilingual topic vectors ahead of the team's first non-Latin request (saves one ~250 ms call there)."""
+    tv = await embed.mrl_embed_batch(list(team.blocked_topics))
+    if tv and getattr(team, "topic_mrl", None) is None:
+        team.topic_mrl = np.asarray(tv, dtype=np.float32)
 
 
 async def blocked_topic_multilingual(team: auth.TeamCfg, texts: list[str]) -> tuple[str | None, float]:
@@ -355,6 +386,10 @@ async def chat_completions(request: Request):
     team = auth.get_team(key.team_id)
     if team is None:
         return err(401, "API key's team no longer exists.", "invalid_api_key", "authentication_error")
+    if team.blocked_topics and team.topic_mrl is None and settings.cache_verify_with_mrl and \
+            settings.google_credentials and not getattr(team, "_mrl_warming", False):
+        team._mrl_warming = True
+        _bg(_warm_topic_mrl(team))
     try:
         body = await request.json()
     except Exception:
@@ -516,19 +551,20 @@ async def chat_completions(request: Request):
                 m0["content"] = strip_fences(m0["content"])
         _account(ctx, model_obj, dep, data)
         msg = (data.get("choices") or [{}])[0].get("message") or {}
-        # the model can *generate* new PII: redact it for the trace store too
-        redacted_out = redact_text_for_log(msg.get("content") or json.dumps(msg.get("tool_calls") or ""))
+        # the model can *generate* new PII: the trace emitter redacts this before it is stored (off the hot path)
+        out_text = msg.get("content") or json.dumps(msg.get("tool_calls") or "")
         _guard_output(ctx, team, data)
         schema_ok = (data.get("tomato") or {}).get("schema_valid", True)
         if ns_key and eligible and schema_ok and not msg.get("tool_calls") and data["choices"][0].get("finish_reason") in ("stop", None):
-            share = json.loads(json.dumps(data))  # before PII restore (cache-eligible requests carry none anyway)
+            share = _jcopy(data)  # before PII restore (cache-eligible requests carry none anyway)
             _bg(cache.store(team.id, ns_key, last_user, share, team.cache_ttl_s, data.get("model")))
-        shadow_src = json.loads(json.dumps(data)) if team.shadow_model else None  # PII stays redacted in the store
+        shadow_src = _jcopy(data) if team.shadow_model else None  # PII stays redacted in the store
         for ch_ in data.get("choices") or []:
             restore_message(ch_.get("message") or {}, red)
-        await limiter.settle(ctx.trace_id, team.id, ctx.cost, ctx.tokens_in + ctx.tokens_out)
+        _bg(limiter.settle(ctx.trace_id, team.id, ctx.cost, ctx.tokens_in + ctx.tokens_out))  # reservation covers it meanwhile
         ctx.ttft_client_ms = (time.perf_counter() - ctx.t0) * 1000
-        _finish_trace(ctx, team, key, body, requested, resolved_policy, is_stream, hdr, prompt_slug, prompt_version, redacted_out, experiment)
+        _finish_trace(ctx, team, key, body, requested, resolved_policy, is_stream, hdr, prompt_slug, prompt_version, "",
+                      experiment, raw_out=out_text)
         if shadow_src is not None:
             _maybe_shadow(team, body, model_obj, shadow_src, ctx)
         heads = _resp_headers(ctx)
@@ -546,14 +582,14 @@ async def _serve_hit(ctx, team, key, body, requested, policy, is_stream, hdr, pr
     ctx.cache = "hit"
     ctx.served_model = hit.get("model")
     ctx.provider = "cache"
-    await limiter.settle(ctx.trace_id, team.id, 0, 0)
-    resp = json.loads(json.dumps(hit))
+    _bg(limiter.settle(ctx.trace_id, team.id, 0, 0))
+    resp = _jcopy(hit)
     resp["id"] = "chatcmpl-" + uuid.uuid4().hex[:24]
     resp["created"] = int(time.time())
     resp["usage"] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached": True}
     content = (resp["choices"][0]["message"] or {}).get("content") or ""
     blocked = _guard_output(ctx, team, resp)  # topics may have been added since this answer was stored
-    _finish_trace(ctx, team, key, body, requested, policy, is_stream, hdr, prompt_slug, prompt_version, content)
+    _finish_trace(ctx, team, key, body, requested, policy, is_stream, hdr, prompt_slug, prompt_version, "", raw_out=content)
     heads = {"X-Tomato-Cache": "hit", "X-Tomato-Cache-Layer": str(ctx.cache_info.get("layer")), "X-Tomato-Trace-Id": ctx.trace_id,
              "X-Tomato-Provider": "cache", "X-Tomato-Model": str(hit.get("model")), "X-Tomato-Cost-Micro-INR": "0"}
     if blocked:
@@ -839,16 +875,16 @@ async def _replay_sse(resp: dict, include_usage: bool):
     """Serve a complete response (cache hit / buffered JSON-schema reply) as an OpenAI SSE stream."""
     base = {"id": resp.get("id"), "object": "chat.completion.chunk", "created": resp.get("created"), "model": resp.get("model")}
     msg = resp["choices"][0].get("message") or {}
-    yield f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': ''}, 'finish_reason': None}]})}\n\n"
+    yield f"data: {_sse({**base, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': ''}, 'finish_reason': None}]})}\n\n"
     content = msg.get("content") or ""
     for i in range(0, len(content), 48):
-        yield f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'content': content[i:i + 48]}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+        yield f"data: {_sse({**base, 'choices': [{'index': 0, 'delta': {'content': content[i:i + 48]}, 'finish_reason': None}]})}\n\n"
     if msg.get("tool_calls"):
         tcs = [{**tc, "index": i} for i, tc in enumerate(msg["tool_calls"])]
-        yield f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'tool_calls': tcs}, 'finish_reason': None}]})}\n\n"
-    yield f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': resp['choices'][0].get('finish_reason') or 'stop'}]})}\n\n"
+        yield f"data: {_sse({**base, 'choices': [{'index': 0, 'delta': {'tool_calls': tcs}, 'finish_reason': None}]})}\n\n"
+    yield f"data: {_sse({**base, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': resp['choices'][0].get('finish_reason') or 'stop'}]})}\n\n"
     if include_usage:
-        yield f"data: {json.dumps({**base, 'choices': [], 'usage': resp.get('usage')})}\n\n"
+        yield f"data: {_sse({**base, 'choices': [], 'usage': resp.get('usage')})}\n\n"
     yield "data: [DONE]\n\n"
 
 
@@ -1117,7 +1153,7 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
                          "choices": out_choices}
                 if ctx.ttft_client_ms is None:
                     ctx.ttft_client_ms = (time.perf_counter() - ctx.t0) * 1000
-                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                yield f"data: {_sse(chunk)}\n\n"
                 if cut:
                     break
             br.success()
@@ -1155,8 +1191,8 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
             _account(ctx, model_obj, dep, data)
             text = "".join(content_parts)
             _bg(limiter.settle(ctx.trace_id, team.id, ctx.cost, ctx.tokens_in + ctx.tokens_out))
-            out_for_trace = redact_text_for_log(text or json.dumps(list(tool_acc.values())))
-            _finish_trace(ctx, team, key, body, requested, policy, True, hdr, prompt_slug, prompt_version, out_for_trace, experiment)
+            _finish_trace(ctx, team, key, body, requested, policy, True, hdr, prompt_slug, prompt_version, "", experiment,
+                          raw_out=text or json.dumps(list(tool_acc.values())))
             if ns_key and text and not tool_acc and finish == "stop" and ctx.status == 200:
                 full = {"id": cid, "object": "chat.completion", "created": created, "model": model_obj.name,
                         "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
@@ -1172,7 +1208,8 @@ async def _dispatch_stream(ctx, team, key, body, chain, chaos, red, requested, p
 
 
 def _finish_trace(ctx: Ctx, team, key, body, requested, policy, is_stream, hdr, prompt_slug, prompt_version,
-                  redacted_out: str, experiment: str | None = None):
+                  redacted_out: str, experiment: str | None = None, raw_out: str | None = None):
+    """raw_out: model output not yet redacted; the trace emitter redacts it before anything is stored."""
     total = (time.perf_counter() - ctx.t0) * 1000
     last = message_text((body.get("messages") or [{}])[-1])
     if ctx.ttft_client_ms is not None and ctx.ttft_upstream_ms is not None:
@@ -1195,6 +1232,7 @@ def _finish_trace(ctx: Ctx, team, key, body, requested, policy, is_stream, hdr, 
         "status": ctx.status, "error": ctx.error, "stream": int(bool(is_stream)), "guardrails": ctx.guard,
         "request_redacted": last[:2000], "response_redacted": (redacted_out or "")[:2000], "experiment": experiment,
         "shadow": 0,
+        **({"response_raw": raw_out[:20000]} if raw_out else {}),
     })
 
 

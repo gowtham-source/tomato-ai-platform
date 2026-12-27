@@ -146,8 +146,8 @@ def c3v():
     d.card(1400, cy - 68, 176, 136, "score s", [], "hot", diamond=True)
     d.card(1656, FT[0], 248, FH, "Accept locally", ["s ≥ τ_hi, LTT-certified", "(not certified yet:",
                                                     "needs real traffic)"], "ext")
-    d.card(1656, FT[1], 248, FH, "Escalate: middle band", ["gemini-embedding ≥ 0.92", "AND s ≥ 0.65 (veto)",
-                                                           "→ 14× fewer wrong hits"], "result")
+    d.card(1656, FT[1], 248, FH, "Escalate: middle band", ["gemini-embedding ≥ 0.92", "AND s ≥ 0.65 (veto);",
+                                                           "below 0.65: no network call"], "result")
     d.card(1656, FT[2], 248, FH, "Reject locally", ["s < τ_lo = 0.262 → miss", "skips the network call",
                                                     "(~15% of candidates)"], "result")
     # one to many: pair -> 3 feature groups

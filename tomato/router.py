@@ -20,6 +20,7 @@ retries at 20% of recent traffic (min 10/s) so retries can't amplify an outage.
 import asyncio
 import math
 import random
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -276,6 +277,7 @@ class SpendCap:
         self.usd = row["usd"] if row else 0.0
         self._dirty = 0
         self._r = None
+        self._flush_lock = threading.Lock()  # flushes run in threads: never let an older total overwrite a newer one
         if settings.redis_url:  # durable across restarts/redeploys (ephemeral disks on PaaS)
             try:
                 import redis
@@ -298,15 +300,27 @@ class SpendCap:
         if self._dirty >= 5 or self.usd >= settings.vertex_spend_cap_usd:
             self.flush()
 
-    def flush(self):
+    def _flush_redis(self, usd: float):
+        with self._flush_lock:
+            self._flush_redis_locked(usd)
+
+    def _flush_redis_locked(self, usd: float):
+        try:
+            cur = float(self._r.get(self.REDIS_KEY) or 0)
+            if usd > cur:
+                self._r.set(self.REDIS_KEY, usd)
+        except Exception:
+            pass
+
+    def flush(self, inline: bool = False):
         self._dirty = 0
         if self._r is not None:
-            try:
-                cur = float(self._r.get(self.REDIS_KEY) or 0)
-                if self.usd > cur:
-                    self._r.set(self.REDIS_KEY, self.usd)
-            except Exception:
-                pass
+            try:  # on the event loop: the blocking Redis round trips go to a thread (a slow Redis can't freeze requests)
+                if inline:
+                    raise RuntimeError
+                asyncio.get_running_loop().run_in_executor(None, self._flush_redis, self.usd)
+            except RuntimeError:  # no loop (scripts) or shutdown: do it inline
+                self._flush_redis(self.usd)
         db.x("INSERT INTO provider_spend(provider,usd) VALUES('vertex_total',?) "
              "ON CONFLICT(provider) DO UPDATE SET usd=excluded.usd", (self.usd,))
 

@@ -68,8 +68,8 @@
 <rect x="1656" y="348" width="248" height="112" rx="10" fill="#171a21" stroke="#3fb950" stroke-width="1.5"/>
 <text x="1672" y="382" font-size="15" font-weight="700" fill="#e6e8ee">Escalate: middle band</text>
 <text x="1672" y="400" font-size="13" fill="#aab2c0">gemini-embedding ≥ 0.92</text>
-<text x="1672" y="418" font-size="13" fill="#aab2c0">AND s ≥ 0.65 (veto)</text>
-<text x="1672" y="436" font-size="13" fill="#aab2c0">→ 14× fewer wrong hits</text>
+<text x="1672" y="418" font-size="13" fill="#aab2c0">AND s ≥ 0.65 (veto);</text>
+<text x="1672" y="436" font-size="13" fill="#aab2c0">below 0.65: no network call</text>
 <rect x="1656" y="484" width="248" height="112" rx="10" fill="#171a21" stroke="#3fb950" stroke-width="1.5"/>
 <text x="1672" y="518" font-size="15" font-weight="700" fill="#e6e8ee">Reject locally</text>
 <text x="1672" y="536" font-size="13" fill="#aab2c0">s &lt; τ_lo = 0.262 → miss</text>

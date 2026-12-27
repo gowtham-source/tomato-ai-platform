@@ -764,3 +764,157 @@ def test_team_rpm_patch_takes_effect():
 def test_pii_formats_found_by_the_audit(text, kind):
     r = g.Redactor()
     assert f"<{kind}_1>" in r.redact(text)
+
+
+# ------------------------------------------------------------------ latency work (each must change no decision)
+def test_c3v_veto_skips_the_network_verify(monkeypatch):
+    """A C3V score under the veto is a 'no' whatever gemini-embedding says, so the ~250 ms call is skipped."""
+    from tomato import cache as C, embed
+
+    class V:
+        def decide(self, *a, **k):
+            return "escalate", 0.30
+
+    calls = []
+
+    async def no_network(texts, dims=768):
+        calls.append(texts)
+        return None
+
+    monkeypatch.setattr(C.verifier, "load", lambda: V())
+    monkeypatch.setattr(embed, "mrl_embed_batch", no_network)
+    c = SemanticCache()
+
+    async def run():
+        ns = c.namespace_key("t", {"messages": [{"role": "user", "content": "x"}]}, "auto", "")
+        await c.store("t", ns, "how do I reset my account password", {"choices": [{"message": {"content": "A"}}]}, 60, "m")
+        hit, info = await c.lookup("t", ns, "how can I reset my account password", 0.92)
+        return hit, info
+    hit, info = asyncio.run(run())
+    assert hit is None and info.get("c3v") == 0.3 and calls == [], (info, calls)
+
+
+def test_cache_slot_index_survives_eviction_and_expiry(monkeypatch):
+    from tomato import cache as C
+    monkeypatch.setattr(C, "MAX_PER_NS", 3)
+    monkeypatch.setattr(C.settings, "cache_c3v", False)
+    c = SemanticCache()
+
+    async def run():
+        ns = "n"
+        for i, q in enumerate(["capital of kerala", "capital of goa", "capital of assam", "capital of bihar"]):
+            await c.store("t", ns, q, {"choices": [{"message": {"content": str(i)}}]}, 60, "m")
+        n = c.ns[ns]
+        assert len(n.entries) == 3 and sum(len(v) for v in n.by_sig.values()) == 3
+        assert "capital of kerala" not in [e.raw for e in n.entries]  # oldest evicted from every index
+        assert (await c.lookup("t", ns, "Capital of Goa", 0.9))[0]["choices"][0]["message"]["content"] == "1"
+        for e in n.entries:
+            e.expires = 0  # expired rows are never served, even from the cached matrix
+        assert (await c.lookup("t", ns, "capital of bihar state", 0.9))[0] is None
+    asyncio.run(run())
+
+
+def test_upstream_stream_drains_to_eof_then_releases_connection():
+    """After [DONE] the rest of the body is read (off the hot path) so httpx can pool the connection."""
+    from tomato import providers
+    order = []
+
+    class R:
+        async def aclose(self):
+            order.append("close")
+
+    evs = iter([{"choices": [{"delta": {"content": "b"}}]}, None])
+
+    async def nxt():
+        return next(evs)
+
+    async def drain():
+        order.append("drain")
+
+    async def run():
+        s = providers.UpstreamStream({"choices": [{"delta": {"content": "a"}}]}, nxt, R(), drain)
+        got = [e async for e in s]
+        await asyncio.gather(*providers._draining)
+        await s.aclose()  # idempotent: a later close (gateway finally) must not close twice
+        return got
+    got = asyncio.run(run())
+    assert len(got) == 2 and order == ["drain", "close"], order
+
+
+def test_mrl_embeddings_are_memoised(monkeypatch):
+    import numpy as np
+    from tomato import embed, providers
+    from tomato.router import spend_cap
+    posts = []
+
+    class Resp:
+        status_code = 200
+
+        def __init__(self, n):
+            self.n = n
+
+        def json(self):
+            return {"predictions": [{"embeddings": {"values": list(np.ones(8) * (i + 1))}} for i in range(self.n)]}
+
+    class Cl:
+        async def post(self, url, headers=None, timeout=None, json=None):
+            posts.append([i["content"] for i in json["instances"]])
+            return Resp(len(json["instances"]))
+
+    async def tok():
+        return "t"
+    monkeypatch.setattr(embed.settings, "cache_verify_with_mrl", True)
+    monkeypatch.setattr(embed.settings, "google_credentials", "x.json")
+    monkeypatch.setattr(providers, "client", lambda: Cl())
+    monkeypatch.setattr(providers.vertex_token, "token", tok)
+    monkeypatch.setattr(spend_cap, "allowed", lambda p: True)
+    monkeypatch.setattr(spend_cap, "add", lambda p, u: None)
+    embed._MRL_LRU.clear()
+
+    async def run():
+        a = await embed.mrl_embed_batch(["alpha", "beta"], 8)
+        b = await embed.mrl_embed_batch(["beta", "gamma", "alpha"], 8)
+        return a, b
+    a, b = asyncio.run(run())
+    assert posts == [["alpha", "beta"], ["gamma"]], posts  # only the new text goes over the network
+    assert np.allclose(a[0], b[2]) and np.allclose(a[1], b[0]) and len(b) == 3
+    embed._MRL_LRU.clear()
+
+
+def test_trace_output_is_redacted_before_storage():
+    from tomato import traces
+    batch = [{"trace_id": "x", "response_raw": "reach me at priya.k@example.co.in or 9876543210"}]
+    traces._redact_outputs(batch)
+    assert "response_raw" not in batch[0]
+    out = batch[0]["response_redacted"]
+    assert "priya" not in out and "9876543210" not in out and "<EMAIL_1>" in out, out
+
+
+def test_spend_cap_flush_never_blocks_the_event_loop():
+    import time as _t
+    from tomato.router import SpendCap
+    sets = []
+
+    class SlowRedis:
+        def get(self, k):
+            _t.sleep(0.3)  # a slow Redis
+            return sets[-1] if sets else 0
+
+        def set(self, k, v):
+            sets.append(v)
+
+    cap = SpendCap()
+    cap._r = SlowRedis()
+
+    async def run():
+        cap.usd = 1.0
+        t = _t.perf_counter()
+        cap.flush()
+        cap.usd = 2.0
+        cap.flush()
+        blocked = _t.perf_counter() - t
+        await asyncio.sleep(0.9)
+        return blocked
+    blocked = asyncio.run(run())
+    assert blocked < 0.1, blocked  # was 0.6 s on the event loop
+    assert sets and max(sets) == 2.0 and sets[-1] == 2.0, sets  # the newer total is never overwritten

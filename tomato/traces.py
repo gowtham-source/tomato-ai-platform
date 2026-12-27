@@ -6,7 +6,8 @@ A background emitter drains the queue in batches (100 events or 100 ms) and eith
   - writes directly to the trace store (single-container mode), or
   - XADDs to the Redis Stream `traces:ingest` (MAXLEN ~ 500k). A separate `trace-worker`
     process (python -m tomato.trace_worker) consumes it with XREADGROUP, bulk-inserts and XACKs.
-Only PII-redacted text ever enters an event.
+Only PII-redacted text ever leaves the process: model output can arrive as `response_raw` and is redacted
+here, in the emitter, before it is written or XADDed (that keeps the redaction CPU off the request path).
 """
 import asyncio
 import json
@@ -53,7 +54,17 @@ def emit(ev: dict) -> None:
         metrics["traces_dropped_total"] += 1
 
 
+def _redact_outputs(batch) -> None:
+    from .guardrails import redact_text_for_log
+    for ev in batch:
+        raw = ev.pop("response_raw", None)
+        if raw:
+            ev["response_redacted"] = redact_text_for_log(raw)[:2000]
+
+
 async def _flush(batch):
+    if any("response_raw" in ev for ev in batch):
+        await asyncio.to_thread(_redact_outputs, batch)  # a big batch must not hold the event loop
     if _redis is not None:
         pipe = _redis.pipeline(transaction=False)
         for ev in batch:

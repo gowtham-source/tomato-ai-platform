@@ -13,6 +13,13 @@ from typing import AsyncIterator
 
 import httpx
 
+try:  # ~5x faster SSE parsing; same objects
+    import orjson
+
+    _loads = orjson.loads
+except ImportError:  # pragma: no cover
+    _loads = json.loads
+
 from .config import settings
 
 RETRYABLE = {408, 429, 500, 502, 503, 504, 529}
@@ -82,7 +89,8 @@ def client() -> httpx.AsyncClient:
     if _client is None:
         _client = httpx.AsyncClient(
             timeout=httpx.Timeout(settings.upstream_total_timeout_s, connect=5.0),
-            limits=httpx.Limits(max_connections=1000, max_keepalive_connections=200),
+            # keep idle connections 90 s (httpx default: 5 s) so a quiet minute doesn't cost a new TCP+TLS handshake
+            limits=httpx.Limits(max_connections=1000, max_keepalive_connections=200, keepalive_expiry=90.0),
         )
     return _client
 
@@ -94,6 +102,7 @@ class _VertexToken:
         self._creds = None
         self._lock = threading.Lock()
         self.project = None
+        self._bg = None
 
     def _load(self):
         from google.oauth2 import service_account
@@ -112,9 +121,14 @@ class _VertexToken:
 
     async def token(self) -> str:
         c = self._creds
-        if c is not None and c.valid and c.expiry and (c.expiry.timestamp() - time.time()) > 300:
+        left = (c.expiry.timestamp() - time.time()) if (c is not None and c.valid and c.expiry) else -1
+        if left > 300:
             return c.token
-        return await asyncio.to_thread(self._refresh)
+        if left > 60:  # refresh window: keep serving the valid token, refresh once in the background
+            if self._bg is None or self._bg.done():
+                self._bg = asyncio.ensure_future(asyncio.to_thread(self._refresh))
+            return c.token
+        return await asyncio.to_thread(self._refresh)  # first call, or truly about to expire
 
 
 vertex_token = _VertexToken()
@@ -294,9 +308,12 @@ async def stream(provider: str, upstream_model: str, body: dict, chaos: set) -> 
             if data == "[DONE]":
                 return None
             try:
-                return json.loads(data)
-            except json.JSONDecodeError:
-                continue
+                return _loads(data)
+            except ValueError:  # orjson is stricter (NaN, >64-bit ints): never drop an event json can read
+                try:
+                    return json.loads(data)
+                except ValueError:
+                    continue
         return None
 
     # Wait for the first real event under the TTFT timeout before committing to this provider.
@@ -322,7 +339,14 @@ async def stream(provider: str, upstream_model: str, body: dict, chaos: set) -> 
         e = first["error"]
         raise UpstreamError(int(e.get("code") or 502) if str(e.get("code", "")).isdigit() else 502, str(e.get("message")), provider)
 
-    return UpstreamStream(first, _next_event, resp)
+    async def _drain():
+        async for _ in lines:  # read past [DONE] to the end of the body, so the connection can be reused
+            pass
+
+    return UpstreamStream(first, _next_event, resp, _drain)
+
+
+_draining: set = set()
 
 
 class UpstreamStream:
@@ -330,8 +354,8 @@ class UpstreamStream:
     even if iteration never started (an un-started async generator's `finally` never runs, which
     leaked the losing connection of a hedge race)."""
 
-    def __init__(self, first: dict, next_event, resp):
-        self._first, self._next, self._resp, self._closed = first, next_event, resp, False
+    def __init__(self, first: dict, next_event, resp, drain=None):
+        self._first, self._next, self._resp, self._closed, self._drain = first, next_event, resp, False, drain
 
     def __aiter__(self):
         return self
@@ -348,9 +372,27 @@ class UpstreamStream:
             await self.aclose()
             raise
         if ev is None:
-            await self.aclose()
+            if self._drain is not None and not self._closed:
+                # [DONE] seen: finish reading the body off the hot path, then release the connection to the pool
+                # (closing a half-read response makes httpcore drop it: one new TCP+TLS handshake per stream)
+                self._closed = True
+                t = asyncio.ensure_future(self._drain_then_close())
+                _draining.add(t)
+                t.add_done_callback(_draining.discard)
+            else:
+                await self.aclose()
             raise StopAsyncIteration
         return ev
+
+    async def _drain_then_close(self) -> None:
+        try:
+            await asyncio.wait_for(self._drain(), 2.0)
+        except BaseException:  # noqa: BLE001
+            pass
+        try:
+            await self._resp.aclose()
+        except BaseException:  # noqa: BLE001
+            pass
 
     async def aclose(self) -> None:
         if not self._closed:

@@ -13,6 +13,7 @@ candidate, so most cache misses never pay a network embedding call.
 import asyncio
 import threading
 import time
+from collections import OrderedDict
 
 import numpy as np
 
@@ -58,6 +59,10 @@ def truncate(v: np.ndarray, dims: int) -> np.ndarray:
 # ---------------------------------------------------------------- tier 2: Vertex MRL embedding
 MRL_DIMS = 768
 _mrl_disabled_until = 0.0
+# same text -> same vector: a small LRU spares repeat network calls (Hindi topic check then cache verify of the
+# same prompt, repeated prompts, team topic lists). 4096 x 768 float32 ~ 12 MB.
+_MRL_LRU: OrderedDict = OrderedDict()
+MRL_LRU_MAX = 4096
 
 
 async def mrl_embed(text: str, dims: int = MRL_DIMS) -> np.ndarray | None:
@@ -76,6 +81,14 @@ async def mrl_embed_batch(texts: list[str], dims: int = MRL_DIMS) -> list | None
     from .router import spend_cap
     if not spend_cap.allowed("vertex"):
         return None
+    keys = [(t[:8000], dims) for t in texts]
+    have = {k: _MRL_LRU[k] for k in keys if k in _MRL_LRU}
+    for k in have:
+        _MRL_LRU.move_to_end(k)
+    todo = list(dict.fromkeys(k for k in keys if k not in have))
+    if not todo:
+        return [have[k] for k in keys]
+    texts = [k[0] for k in todo]
     try:
         tok = await vertex_token.token()
         url = (f"https://us-central1-aiplatform.googleapis.com/v1/projects/{vertex_token.project}/locations/us-central1"
@@ -91,7 +104,11 @@ async def mrl_embed_batch(texts: list[str], dims: int = MRL_DIMS) -> list | None
             v = np.asarray(p["embeddings"]["values"], dtype=np.float32)
             out.append(v / (np.linalg.norm(v) or 1.0))
         spend_cap.add("vertex", 0.15 * (sum(len(t) for t in texts) / 4) / 1e6)
-        return out
+        for k, v in zip(todo, out):
+            have[k] = _MRL_LRU[k] = v
+        while len(_MRL_LRU) > MRL_LRU_MAX:
+            _MRL_LRU.popitem(last=False)
+        return [have[k] for k in keys]
     except Exception:
         _mrl_disabled_until = time.monotonic() + 30
         return None

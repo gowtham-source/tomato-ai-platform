@@ -128,11 +128,15 @@ def slot_signature(text: str) -> str:
     return json.dumps([nums, ids, bool(neg), pol, units, script_tag(text), cal, agg, lit], separators=(",", ":"))
 
 
+_ABOVE_LATIN = re.compile(r"[\u0250-\U0010FFFF]")
+
+
 def script_tag(text: str) -> str:
     """Language/script partition so a Hindi question is never answered from an English cache entry."""
-    letters = [c for c in text if c.isalpha()]
-    if letters and sum(1 for c in letters if ord(c) > 0x24F) / len(letters) > 0.2:
-        return "indic"
+    if _ABOVE_LATIN.search(text):  # only then can the non-Latin share exceed 0; skip the per-character scan otherwise
+        letters = [c for c in text if c.isalpha()]
+        if letters and sum(1 for c in letters if ord(c) > 0x24F) / len(letters) > 0.2:
+            return "indic"
     words = set(re.findall(r"[a-z]+", text.lower()))
     return "hinglish" if len(words & _HINGLISH) >= 2 else "latin"
 
@@ -160,8 +164,47 @@ class Entry:
 
 @dataclass
 class Namespace:
-    entries: list = field(default_factory=list)
+    entries: list = field(default_factory=list)  # insertion order (oldest first)
     exact: dict = field(default_factory=dict)
+    by_sig: dict = field(default_factory=dict)  # slot signature -> entries, insertion order
+    mats: dict = field(default_factory=dict)  # slot signature -> (static matrix, expiry array), built lazily
+
+    def add(self, e: Entry) -> None:
+        self.entries.append(e)
+        self.exact[e.key_exact] = e
+        self.by_sig.setdefault(e.sig, []).append(e)
+        self.mats.pop(e.sig, None)
+
+    def evict_oldest(self) -> None:
+        old = self.entries.pop(0)
+        if self.exact.get(old.key_exact) is old:
+            del self.exact[old.key_exact]
+        grp = self.by_sig.get(old.sig) or []
+        if grp and grp[0] is old:
+            grp.pop(0)
+        elif old in grp:
+            grp.remove(old)
+        if not grp:
+            self.by_sig.pop(old.sig, None)
+        self.mats.pop(old.sig, None)
+
+    def keep(self, live: list) -> None:
+        self.entries = live
+        self.exact = {e.key_exact: e for e in live}
+        self.by_sig = {}
+        for e in live:
+            self.by_sig.setdefault(e.sig, []).append(e)
+        self.mats = {}
+
+    def matrix(self, sig: str):
+        """(stacked static vectors, expiry times, entries) for one slot signature; rebuilt only after a write.
+        Replaces np.stack over a Python list on every lookup (7 ms at 5,000 entries -> ~0.1 ms)."""
+        m = self.mats.get(sig)
+        if m is None:
+            grp = self.by_sig.get(sig) or []
+            m = self.mats[sig] = (np.stack([x.static_vec for x in grp]) if grp else None,
+                                  np.array([x.expires for x in grp], dtype=np.float64), grp)
+        return m
 
 
 class Stats:
@@ -197,8 +240,7 @@ class SemanticCache:
         for k in list(self.ns):
             n = self.ns[k]
             if any(e.expires <= now for e in n.entries):
-                n.entries = [e for e in n.entries if e.expires > now]
-                n.exact = {e.key_exact: e for e in n.entries}
+                n.keep([e for e in n.entries if e.expires > now])
             if not n.entries:
                 del self.ns[k]
 
@@ -258,15 +300,20 @@ class SemanticCache:
             info.update(layer="l1_exact", similarity=1.0)
             return e.response, info
         sig = slot_signature(query)
-        live = [x for x in ns.entries if x.expires > now]
-        same_sig = [x for x in live if x.sig == sig]
-        if not same_sig:
-            if live:
+        mat, exp, grp = ns.matrix(sig)
+        alive = exp > now
+        n_alive = int(alive.sum())
+        if not n_alive:
+            if any(x.expires > now for x in ns.entries):
                 self.stats.inc(team, "slot_guard_blocks")
             self.stats.inc(team, "miss")
             return None, info
+        if n_alive == len(grp):  # usual case: nothing expired, use the cached matrix as is
+            same_sig = grp
+        else:  # same rows, same order as filtering the live entries first
+            same_sig = [x for x, a in zip(grp, alive) if a]
+            mat = mat[alive]
         qv = embed.static_embed_one(qn)
-        mat = np.stack([x.static_vec for x in same_sig])
         if len(same_sig) > 2048:  # Matryoshka funnel: coarse 64-d prefix, rescore top-32 at full dims
             coarse = embed.truncate(mat, COARSE_DIMS) @ embed.truncate(qv, COARSE_DIMS)
             top = np.argsort(-coarse)[:32]
@@ -298,6 +345,11 @@ class SemanticCache:
             ok, sim, layer = True, info["c3v"], "l2_c3v"
         elif decision == "reject":
             ok, sim, layer = False, info["c3v"], "l2_c3v_reject"
+        elif decision == "escalate" and info.get("c3v", 1.0) < settings.cache_c3v_veto:
+            # below the veto the answer is "no" whatever the network embedding says, so don't pay ~250 ms to ask.
+            # (Same decision when the embedding works; safer when it fails: the static fallback is never used.)
+            ok, sim, layer = False, info["c3v"], "l2_c3v_veto"
+            self.stats.inc(team, "verify_skipped")
         else:
             # lazy tier 2: query and candidate are embedded in one batched call, only now that a
             # near-hit exists; the candidate's MRL vector is then memoised on the entry
@@ -335,11 +387,9 @@ class SemanticCache:
                   time.time() + ttl_s, model, text=qn, raw=query)
         self._sweep(time.time())
         ns = self._ns(ns_key)
-        ns.entries.append(e)
-        ns.exact[e.key_exact] = e
+        ns.add(e)
         if len(ns.entries) > MAX_PER_NS:
-            old = ns.entries.pop(0)
-            ns.exact.pop(old.key_exact, None)
+            ns.evict_oldest()
         self.stats.inc(team, "writes")
 
     def purge_team(self, team_id: str) -> None:
