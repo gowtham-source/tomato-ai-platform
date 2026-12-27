@@ -10,7 +10,7 @@ runs on top of it to prove it works.
 ![Gateway architecture](docs/architecture-gateway.svg)
 
 Diagrams, data model, CPU latency and trade-offs: **[ARCHITECTURE.md](ARCHITECTURE.md)**. The trained cache
-verifier (C3V) and the research audit: **[research/README.md](research/README.md)**. Every weak spot we found, how we
+verifier (C3V) and the research audit: **[research/README.md](research/README.md)**; C3V v2 [model](https://huggingface.co/Gowtham25/tomato-c3v) and [dataset](https://huggingface.co/datasets/Gowtham25/tomato-cache-equivalence) on the Hugging Face Hub. Every weak spot we found, how we
 traced it back and how it was fixed: **[docs/FINDINGS.md](docs/FINDINGS.md)**.
 
 ## Contents
@@ -249,11 +249,13 @@ errors (`/api/experiments`). **Hindi PII**: Devanagari digit normalisation plus 
 ## Novel efficiency work
 
 **C3V, a trained cache verifier (new).** A 70k-parameter MLP (279 KB, ~0.3 ms on CPU) over the static
-embeddings the hot path already computes, plus *residual token alignment*. It was trained on 10k Gemini-judged
-answer-equivalence pairs and 136k public pairs, and calibrated with Learn-Then-Test. On hard near-duplicates
-the previous rule (gemini-embedding ≥ 0.92) served a wrong answer 63% of the time; the shipped C3V veto serves
-**11× fewer** wrong answers, and benign paraphrases still hit. Full method, results and the honest negative
-result (no certified local accept at ε ≤ 10%): [research/README.md](research/README.md).
+embeddings the hot path already computes, plus *residual token alignment*. v2 was trained on 21,900
+Gemini-judged answer-equivalence pairs (11,705 of them targeted edge cases from an error analysis of v1) and
+136k public pairs, and calibrated with Learn-Then-Test. On held-out near-duplicates that pass the slot signature,
+the embedding rule alone (gemini-embedding ≥ 0.92) serves 736 wrong answers; with the C3V veto, **52: 14× fewer**.
+Against v1 that's 58% fewer wrong answers and 1.9× the true hits. Full method, results, what got worse and the
+honest negative result (no certified local accept at ε ≤ 5%): [research/README.md](research/README.md);
+[model](https://huggingface.co/Gowtham25/tomato-c3v) and [dataset](https://huggingface.co/datasets/Gowtham25/tomato-cache-equivalence) on the Hugging Face Hub.
 
 1. **Static embeddings on the hot path (N1).** The research baseline puts a 33M-parameter ONNX transformer (bge-small,
    ~4–6 ms on CPU) on every request. It predicted that this saturates the CPU first at 10× traffic. We use
@@ -345,7 +347,7 @@ generated `ADMIN_TOKEN`. `ADMIN_AUTH=false` (demo default) leaves the admin cons
 |---|---|---|
 | Building the platform | Claude Code (Claude Opus) as pair programmer | Code and tests written with Claude, reviewed and run locally and live. Every number in this README comes from a test or benchmark that was run. |
 | Research audit | 4 parallel Claude research agents (read-only) | Audited compatibility, resilience, cache/PII and model design; 19 findings verified against the code, then fixed with tests ([research/README.md](research/README.md)) |
-| C3V training data | Gemini 3.5 Flash (seed queries, paraphrases, hard negatives, 2 judge passes), Gemini 3.1 Flash-Lite (answers) | 10,195 labelled pairs; only pairs where both judges agree are kept. The model itself is trained from scratch, CPU only. |
+| C3V training data | Gemini 3.5 Flash (seed queries, paraphrases, hard negatives, edge-case variants, judge passes), Gemini 3.1 Flash-Lite (answers, second judge) | 21,900 labelled pairs (10,195 general, 11,705 targeted edge cases); only pairs where both judges agree are kept. The model itself is trained from scratch, CPU only. |
 | Runtime | Vertex Gemini 3.x, gpt-oss-120b, Gemma 4, Grok 4.20 (via Vertex MaaS); gemini-embedding-001 | The LLMs that teams' traffic is routed to; the embedding verifies cache hits and non-Latin blocked topics |
 | Diagrams | Claude (Design canvas) | Generated from one layout spec, `docs/diagrams/gen_diagrams.py` |
 

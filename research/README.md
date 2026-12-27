@@ -148,11 +148,88 @@ larger domain calibration set.
 threshold on even a strong embedding model is close to chance and serves a wrong answer most of the time. A
 learned verifier with residual-token alignment cuts that by an order of magnitude at sub-millisecond cost.
 
+## 6. C3V v2: edge-case data and weak-spot fixes
+
+**Hint.** Error analysis of v1 on held-out pairs that reach verification (same slot signature, static cosine
+≥ 0.80, gemini-embedding ≥ 0.92) showed two failure modes:
+- **false hits** on near-sibling swaps: weekday or month, Pune Station vs Pune Airport, average vs median, an added
+  constraint, a changed output format, a flipped direction;
+- **lost hits** on harmless edits: typos, reordering, aliases ("Bengaluru"/"Bangalore", "₹500"/"500 rupees"), filler.
+
+**Fix 1, deterministic.** Exact facts don't belong in a learned model. The slot signature gained weekday and month
+names (including Hindi weekday names), unambiguous aggregate words (median, percentile, p95, variance, …) and
+quoted literals. On the corpus this blocks 44 wrong answers for 12 lost hits.
+
+**Fix 2, data.** `research/gen_edge.py` wrote targeted minimal pairs for each failure mode:
+- 1,422 seed queries from batches 1–3 (time-sensitive ones left out), each with its stored Gemini answer;
+- 9 families: 4 that keep the answer (`typo_noise`, `reorder`, `alias_format`, `filler_register`) and 5 that
+  change it with as few words as possible (`sibling_entity`, `constraint_delta`, `operation_change`,
+  `format_change`, `direction_flip`); variants keep the seed's language and script;
+- generator gemini-3.5-flash (T 0.7); two judges at T 0 (gemini-3.5-flash and gemini-3.1-flash-lite) decide
+  whether the stored answer to `a` is correct for `b`; only agreed pairs are kept;
+- **11,705 of 12,795 pairs kept**; the judges matched the intended label on 92.9%; cost $6.65 on Vertex, plus
+  $0.07 for gemini-embedding vectors.
+
+**Training.** Same architecture and recipe as v1. The domain set grew from 10,195 to 21,900 pairs, beside 136k
+public pairs. Three variants were trained and **chosen on the validation split**: domain weight 3 (v1's
+setting), 10, and 10 with the edge batch at 1.5. Weight 10 had the best validation AUC on the original pairs,
+the edge pairs and both together, and the fewest wrong answers under the cache rule.
+
+**Results on the held-out test split** (seed-disjoint; v1 re-measured with the current slot signature, so its
+numbers differ slightly from section 5):
+
+| AUC | v1 | **v2** |
+|---|---|---|
+| all domain test pairs (3,066) | 0.667 | **0.825** |
+| original batches (1,410) | **0.834** | 0.794 |
+| edge batch (1,656) | 0.504 (chance) | **0.851** |
+| public PAWS test | **0.741** | 0.674 |
+
+Under the production rule (same slot signature, gemini-embedding ≥ 0.92, C3V ≥ 0.65), on the 2,383 test pairs
+that reach verification. The embedding gate alone would accept 1,475, of which 736 are wrong.
+
+| | v1: accepted / wrong / true hits kept | **v2** |
+|---|---|---|
+| all | 324 / 123 (38.0%) / 18.7% | **430 / 52 (12.1%) / 35.2%** |
+| original batches | 124 / 27 (21.8%) / 25.4% | 112 / 24 (21.4%) / 23.0% |
+| edge batch | 200 / 96 (48.0%) / 15.0% | **318 / 28 (8.8%) / 41.9%** |
+
+So v2 serves **58% fewer wrong answers and keeps 1.9× the true hits**. The validation split shows the same
+picture (all pairs: 131 → 63 wrong, 18.8% → 35.7% kept).
+
+Per family on test (v1 → v2):
+- wrong answers: `format_change` 40 → 0, `operation_change` 22 → 5, `direction_flip` 25 → 11,
+  `constraint_delta` 3 → 1, `sibling_entity` 1 → 3;
+- true hits kept: `reorder` 8 → 83, `typo_noise` 15 → 53, `filler_register` 68 → 133, `alias_format` 7 → 19.
+
+**What got worse, honestly reported.**
+- **Original pairs.** AUC fell from 0.834 to 0.794. Under the cache rule that's about the same number of wrong
+  answers (27 → 24 on test, 23 → 26 on validation) but about 2 points fewer true hits kept (paraphrase hits 96 → 86 on test).
+- **Public PAWS** fell from 0.741 to 0.674, because domain data is weighted 10× over public pairs. The weight-3
+  variant kept PAWS at 0.773, but in-domain it served more wrong answers (57 vs 52 on test, 80 vs 63 on
+  validation; 37 vs 26 on the original validation pairs). We chose in-domain accuracy: only pairs that already
+  passed the slot signature and the embedding gate ever reach C3V.
+- **Down-weighting the edge batch** (1.5) recovered some original-pair AUC (0.822 on validation), but lost much of
+  the edge gain (0.714) and served more wrong answers overall. Twenty epochs instead of ten changed nothing
+  (early stopping fires first).
+- **Certification.** Learn-Then-Test still can't certify local accepts at ε = 1%, the gateway's setting. At
+  ε = 10% v2 certifies τ_hi = 0.875 (v1 couldn't). C3V stays a veto and a local reject.
+
+**Latency side effect.** 68.5% of escalated candidates score under the veto, so the gateway now decides them
+locally instead of waiting on gemini-embedding ([FINDINGS.md](../docs/FINDINGS.md), D2).
+
+**On the Hugging Face Hub.**
+- Model: [Gowtham25/tomato-c3v](https://huggingface.co/Gowtham25/tomato-c3v): weights, numpy inference, results.
+- Data: [Gowtham25/tomato-cache-equivalence](https://huggingface.co/datasets/Gowtham25/tomato-cache-equivalence):
+  our 21,900 generated, judge-labelled pairs with the training splits. The public pairs are linked, not re-hosted.
+
 ## Reproduce
 
 ```
 python research/gen_pairs.py [--tag=_b2 --per-cat=20 --conc=24]   # Gemini seed queries, pairs, judged labels
+python research/gen_edge.py --seeds=2000 --conc=20                   # v2: targeted edge-case pairs, two judges
 python research/embed_domain_mrl.py                                  # gemini-embedding baseline vectors
 # on a CPU box with torch + model2vec, next to tomato/verifier.py:
-python research/train_c3v.py --data data --out out                    # train, calibrate (LTT), evaluate
+python research/train_c3v.py --data data --out out --domain-weight 10  # train, calibrate (LTT), evaluate (v2)
+python research/hf_upload.py [--dry]                                 # model + our pairs to the Hugging Face Hub
 ```

@@ -179,3 +179,19 @@ The hint and backtrack, in short:
   - **false hits** on near-sibling swaps: weekday or month, Pune Station vs Pune Airport, average vs median, an added constraint, a changed output format, a flipped direction.
 - The weekday/month swaps are exact facts, so they went into the deterministic **slot signature**: weekday and month names (including Hindi weekday names) and unambiguous aggregate words. On the training corpus this blocks 44 wrong answers for 12 lost hits.
 - Everything fuzzy went into **new training data**: targeted minimal pairs for each failure mode, labelled by two different Gemini judges.
+
+The fix and the proof:
+- **Data:** 11,705 new pairs in 9 families (`research/gen_edge.py`), kept only where both judges agreed; $6.65.
+- **Retrain:** same model and recipe. The variant was chosen on the validation split.
+- **Proof** on the held-out test split, under the production cache rule:
+
+| | v1 | v2 |
+|---|---|---|
+| wrong answers served (all pairs that reach verification) | 123 of 324 (38.0%) | **52 of 430 (12.1%)** |
+| true hits kept | 18.7% | **35.2%** |
+| edge cases: wrong answers · AUC | 96 of 200 · 0.504 | **28 of 318 · 0.851** |
+| original pairs: wrong answers · AUC | 27 of 124 · **0.834** | 24 of 112 · 0.794 |
+
+- **Paid for:** about 2 points fewer true hits on the original pairs, and public PAWS AUC 0.741 → 0.674 (domain data weighted 10×). Both are reported in the research write-up.
+- **Guarded by:** the live suite (semantic hit still served, Kerala ≠ Karnataka still missed) and the unit tests.
+- **On the Hub:** [model](https://huggingface.co/Gowtham25/tomato-c3v) and [dataset](https://huggingface.co/datasets/Gowtham25/tomato-cache-equivalence).

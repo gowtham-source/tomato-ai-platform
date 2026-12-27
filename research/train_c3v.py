@@ -92,6 +92,7 @@ def main():
     ap.add_argument("--out", default="out")
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--domain-weight", type=float, default=3.0)
+    ap.add_argument("--edge-weight", type=float, default=None, help="weight of the targeted edge batch (default: domain weight)")
     ap.add_argument("--public-max", type=int, default=0, help="subsample public pairs (0 = all)")
     args = ap.parse_args()
     D, O = Path(args.data), Path(args.out)
@@ -112,6 +113,8 @@ def main():
         dom += [json.loads(x) for x in open(f, encoding="utf-8")]
     for r in dom:
         r["src"], r["w"] = "domain", args.domain_weight  # small but in-distribution
+        if r.get("batch") == "edge" and args.edge_weight is not None:
+            r["w"] = args.edge_weight
     rows += dom
     for r in rows:
         r["split"] = split_of(r)

@@ -51,11 +51,12 @@ feature vector:
 - lexical overlap and slot-mismatch flags
 - residual token alignment and word-order agreement
 
-It was trained on 10,195 Gemini-judged answer-equivalence pairs plus 136k public pairs, and calibrated with
-Learn-Then-Test.
+v2 was trained on 21,900 Gemini-judged answer-equivalence pairs (11,705 of them targeted edge cases) plus 136k
+public pairs, and calibrated with Learn-Then-Test.
 
-On held-out hard near-duplicates it cuts wrong cache answers from 422 to 38. Method, results and the negative
-result (no certified local accept yet): [research/README.md](research/README.md).
+On held-out near-duplicates that pass the slot signature it cuts wrong cache answers from 736 (embedding rule
+alone) to 52, and keeps 1.9× the true hits v1 kept. Method, results, trade-offs and the negative result (no
+certified local accept at ε ≤ 5%): [research/README.md](research/README.md#6-c3v-v2-edge-case-data-and-weak-spot-fixes).
 
 ## 3. Data model
 
@@ -115,7 +116,7 @@ took 3.5–7.8 s; the reasoning-effort governor (`low`) brought gemini-3.8-flash
 |---|---|---|---|
 | Language | Python + FastAPI + httpx | Go | Ship every requirement in the time box. The hot path has no blocking I/O and keeps its state in-process, so overhead is already ~4 ms p95. The design ports directly to Go. |
 | Hot-path embedding | Static model2vec (0.07 ms, CPU) | Transformer embedding on every request (4–6 ms, or a GPU) | The accurate embedding runs only on cache candidates (lazy cascade). |
-| Cache safety | Slot partition + C3V veto + embedding verify | One cosine threshold | Cosine alone served a wrong answer 63% of the time on hard near-duplicates. The cost is about half of the true hits on that adversarial set. |
+| Cache safety | Slot partition + C3V veto + embedding verify | One cosine threshold | Cosine alone serves a wrong answer about half the time on hard near-duplicates (736 of 1,475). The cost: on that adversarial set C3V v2 keeps about a third of the true hits (35%). |
 | Budgets | Reserve the expected cost (incl. `n`) at the priciest model in the chain; near exhaustion, atomically extend to the worst case and clamp `max_tokens` to what was granted | Charge after the call; or always reserve the worst case | Spend stays within the budget even under concurrency (adversarial test: ₹0.91 of ₹1, was ₹27.7). Teams with plenty of budget keep small reservations, so concurrency isn't throttled by worst cases that never happen. A big `max_tokens` is a ceiling: it is lowered, not refused. |
 | Failover | Before the first streamed byte only | Mid-stream retry | Mid-stream retry would duplicate or garble tokens the client already received. |
 | 429 handling | Per-deployment cooldown | Trip the provider breaker | One model's quota must not take down every model on that provider. |

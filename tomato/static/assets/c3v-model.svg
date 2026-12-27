@@ -69,18 +69,18 @@
 <text x="1672" y="382" font-size="15" font-weight="700" fill="#e6e8ee">Escalate: middle band</text>
 <text x="1672" y="400" font-size="13" fill="#aab2c0">gemini-embedding ≥ 0.92</text>
 <text x="1672" y="418" font-size="13" fill="#aab2c0">AND s ≥ 0.65 (veto)</text>
-<text x="1672" y="436" font-size="13" fill="#aab2c0">→ 11× fewer wrong hits</text>
+<text x="1672" y="436" font-size="13" fill="#aab2c0">→ 14× fewer wrong hits</text>
 <rect x="1656" y="484" width="248" height="112" rx="10" fill="#171a21" stroke="#3fb950" stroke-width="1.5"/>
 <text x="1672" y="518" font-size="15" font-weight="700" fill="#e6e8ee">Reject locally</text>
-<text x="1672" y="536" font-size="13" fill="#aab2c0">s &lt; τ_lo = 0.213 → miss</text>
+<text x="1672" y="536" font-size="13" fill="#aab2c0">s &lt; τ_lo = 0.262 → miss</text>
 <text x="1672" y="554" font-size="13" fill="#aab2c0">skips the network call</text>
-<text x="1672" y="572" font-size="13" fill="#aab2c0">(~16% of candidates)</text>
+<text x="1672" y="572" font-size="13" fill="#aab2c0">(~15% of candidates)</text>
 <rect x="96" y="720" width="280" height="136" rx="10" fill="#171a21" stroke="#d29922" stroke-width="1.5"/>
 <text x="112" y="757" font-size="15" font-weight="700" fill="#e6e8ee">Training data</text>
-<text x="112" y="775" font-size="13" fill="#aab2c0">10,195 Gemini-judged pairs:</text>
-<text x="112" y="793" font-size="13" fill="#aab2c0">would A&#x27;s answer be right for B?</text>
-<text x="112" y="811" font-size="13" fill="#aab2c0">+ 136k public pairs (PAWS,</text>
-<text x="112" y="829" font-size="13" fill="#aab2c0">QQP, MRPC, STS-B)</text>
+<text x="112" y="775" font-size="13" fill="#aab2c0">21,900 Gemini-judged pairs,</text>
+<text x="112" y="793" font-size="13" fill="#aab2c0">11,705 of them edge cases:</text>
+<text x="112" y="811" font-size="13" fill="#aab2c0">is A&#x27;s answer right for B?</text>
+<text x="112" y="829" font-size="13" fill="#aab2c0">+ 136k public (PAWS, QQP, …)</text>
 <rect x="472" y="720" width="200" height="136" rx="10" fill="#171a21" stroke="#d29922" stroke-width="1.5"/>
 <text x="488" y="766" font-size="15" font-weight="700" fill="#e6e8ee">Group split</text>
 <text x="488" y="784" font-size="13" fill="#aab2c0">70 / 15 / 15 by seed;</text>
@@ -98,10 +98,10 @@
 <text x="1080" y="811" font-size="13" fill="#aab2c0">→ τ_hi, τ_lo and veto</text>
 <text x="1080" y="829" font-size="13" fill="#aab2c0">shipped as c3v.npz</text>
 <rect x="1400" y="720" width="504" height="136" rx="10" fill="#171a21" stroke="#3fb950" stroke-width="1.5"/>
-<text x="1416" y="766" font-size="15" font-weight="700" fill="#e6e8ee">Held-out results (1,410 domain pairs)</text>
-<text x="1416" y="784" font-size="13" fill="#aab2c0">Wrong cache answers: 422 → 38 (11× fewer)</text>
-<text x="1416" y="802" font-size="13" fill="#aab2c0">Precision @ recall 0.5: 0.885 vs 0.451 for embedding cosine</text>
-<text x="1416" y="820" font-size="13" fill="#aab2c0">AUC 0.834 · static cosine 0.289 (anti-correlated)</text>
+<text x="1416" y="766" font-size="15" font-weight="700" fill="#e6e8ee">Held-out results, v2 (3,066 domain pairs)</text>
+<text x="1416" y="784" font-size="13" fill="#aab2c0">Wrong cache answers: 736 → 52 (14× fewer)</text>
+<text x="1416" y="802" font-size="13" fill="#aab2c0">vs v1: 123 → 52 wrong, 1.9× the true hits kept</text>
+<text x="1416" y="820" font-size="13" fill="#aab2c0">AUC 0.825 (edge cases 0.851) · static cosine 0.478</text>
 <text x="1572.0" y="252" font-size="13" fill="#8b93a7" text-anchor="middle">s ≥ τ_hi</text>
 <text x="1616.0" y="388" font-size="13" fill="#8b93a7" text-anchor="middle">between</text>
 <text x="1572.0" y="564" font-size="13" fill="#8b93a7" text-anchor="middle">s &lt; τ_lo</text>

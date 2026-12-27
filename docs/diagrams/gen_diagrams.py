@@ -147,9 +147,9 @@ def c3v():
     d.card(1656, FT[0], 248, FH, "Accept locally", ["s ≥ τ_hi, LTT-certified", "(not certified yet:",
                                                     "needs real traffic)"], "ext")
     d.card(1656, FT[1], 248, FH, "Escalate: middle band", ["gemini-embedding ≥ 0.92", "AND s ≥ 0.65 (veto)",
-                                                           "→ 11× fewer wrong hits"], "result")
-    d.card(1656, FT[2], 248, FH, "Reject locally", ["s < τ_lo = 0.213 → miss", "skips the network call",
-                                                    "(~16% of candidates)"], "result")
+                                                           "→ 14× fewer wrong hits"], "result")
+    d.card(1656, FT[2], 248, FH, "Reject locally", ["s < τ_lo = 0.262 → miss", "skips the network call",
+                                                    "(~15% of candidates)"], "result")
     # one to many: pair -> 3 feature groups
     d.arrow([(296, cy), (344, cy)], None, head=False)
     d.segs[-1]["plain"] = True
@@ -173,16 +173,16 @@ def c3v():
     d.arrow([(1488, cy + 68), (1488, fc[2]), (1656, fc[2])], "From score s to Reject locally, if s < τ_lo")
     d.label(1536, fc[2] + 12, 72, "s < τ_lo")
     T = 720
-    d.card(96, T, 280, 136, "Training data", ["10,195 Gemini-judged pairs:", "would A's answer be right for B?",
-                                              "+ 136k public pairs (PAWS,", "QQP, MRPC, STS-B)"], "offline")
+    d.card(96, T, 280, 136, "Training data", ["21,900 Gemini-judged pairs,", "11,705 of them edge cases:", "is A's answer right for B?",
+                                              "+ 136k public (PAWS, QQP, …)"], "offline")
     d.card(472, T, 200, 136, "Group split", ["70 / 15 / 15 by seed;", "paraphrases of one query",
                                              "never cross splits"], "offline")
     d.card(768, T, 200, 136, "Train", ["AdamW, early stopping", "domain weight × 10", "temperature scaling"], "offline")
     d.card(1064, T, 240, 136, "Calibrate (LTT)", ["Clopper-Pearson tests +", "Bonferroni over a grid",
                                                   "→ τ_hi, τ_lo and veto", "shipped as c3v.npz"], "offline")
-    d.card(1400, T, 504, 136, "Held-out results (1,410 domain pairs)",
-           ["Wrong cache answers: 422 → 38 (11× fewer)", "Precision @ recall 0.5: 0.885 vs 0.451 for embedding cosine",
-            "AUC 0.834 · static cosine 0.289 (anti-correlated)"], "result")
+    d.card(1400, T, 504, 136, "Held-out results, v2 (3,066 domain pairs)",
+           ["Wrong cache answers: 736 → 52 (14× fewer)", "vs v1: 123 → 52 wrong, 1.9× the true hits kept",
+            "AUC 0.825 (edge cases 0.851) · static cosine 0.478"], "result")
     for a, b, n1, n2 in ((376, 472, "Training data", "Group split"), (672, 768, "Group split", "Train"),
                          (968, 1064, "Train", "Calibrate"), (1304, 1400, "Calibrate", "Held-out results")):
         d.arrow([(a, T + 68), (b, T + 68)], f"From {n1} to {n2}")

@@ -8,7 +8,8 @@ from tomato import embed  # noqa: E402
 D = Path(__file__).parent / "data"
 
 async def main():
-    rows = [json.loads(x) for f in sorted(D.glob("domain_pairs*.jsonl")) for x in open(f, encoding="utf-8")]
+    files = sorted(D.glob("domain_pairs*.jsonl")) + sorted(D.glob("domain_labeled_edge*.jsonl"))
+    rows = [json.loads(x) for f in files for x in open(f, encoding="utf-8")]
     texts = sorted({t for r in rows for t in (r["a"], r["b"])})
     out = {}
     if (D / "domain_mrl.npz").exists():  # incremental: keep vectors already computed
